@@ -157,6 +157,35 @@ public final class CsvFormatCodec {
 		return w.toByteArray();
 	}
 
+	private static String readName(ByteReader r, int id) {
+		if (id == OTHER) {
+			return new String(r.readLengthPrefixed(), UTF8);
+		}
+		if (id < NAMES.length) {
+			return NAMES[id];
+		}
+		throw new IllegalArgumentException("unknown encoding id: " + id);
+	}
+
+	private static CsvEncoding encodingFor(String name, int bomKind) {
+		CsvEncoding enc = CsvEncoding.of(name, BOMS[bomKind]);
+		if (!Arrays.equals(enc.bom, BOMS[bomKind])) {
+			throw new IllegalArgumentException("inconsistent BOM");
+		}
+		return enc;
+	}
+
+	/** 書式情報の先頭から、文字コードだけを読む (本文の復号に先に必要)。 */
+	public static CsvEncoding encodingOf(byte[] data) {
+		ByteReader r = new ByteReader(data, 0);
+		int b0 = r.readByte();
+		String name = readName(r, b0 & 7);
+		if ((b0 >> 6 & 1) != 0) {
+			r.readCount(0xFFFF);
+		}
+		return encodingFor(name, (b0 >> 3) & 3);
+	}
+
 	/**
 	 * @param recordCount 本文のレコード数
 	 */
@@ -169,22 +198,10 @@ public final class CsvFormatCodec {
 		boolean customSeparator = (b0 >> 6 & 1) != 0;
 		boolean exceptions = (b0 >> 7 & 1) != 0;
 
-		String name;
-		if (id == OTHER) {
-			name = new String(r.readLengthPrefixed(), UTF8);
-		}
-		else if (id < NAMES.length) {
-			name = NAMES[id];
-		}
-		else {
-			throw new IllegalArgumentException("unknown encoding id: " + id);
-		}
+		String name = readName(r, id);
 		char separator = customSeparator ? (char) r.readCount(0xFFFF) : ',';
 
-		CsvEncoding enc = CsvEncoding.of(name, BOMS[bomKind]);
-		if (!Arrays.equals(enc.bom, BOMS[bomKind])) {
-			throw new IllegalArgumentException("inconsistent BOM");
-		}
+		CsvEncoding enc = encodingFor(name, bomKind);
 
 		int b1 = r.readByte();
 		byte[] mainTerminator = terminatorBytes(b1 & 3, enc);

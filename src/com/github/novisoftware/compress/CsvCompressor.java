@@ -56,7 +56,7 @@ public final class CsvCompressor {
 		w.writeBytes(MAGIC);
 		w.writeLengthPrefixed(CsvFormatCodec.write(format));
 		w.writeBytes(ColumnarTable.encode(CsvFormatAnalyzer.bodiesOf(doc), doc.encoding.unitSize,
-				CsvHeaderDetector.hasHeader(doc), null));
+				CsvHeaderDetector.hasHeader(doc), null, doc.encoding.charset));
 		byte[] result = w.toByteArray();
 
 		if (!Arrays.equals(decompress(result), csv)) {
@@ -81,7 +81,8 @@ public final class CsvCompressor {
 			}
 		}
 		byte[] formatBytes = r.readLengthPrefixed();
-		List<List<byte[]>> bodies = ColumnarTable.decode(r.readBytes(r.remaining()));
+		List<List<byte[]>> bodies = ColumnarTable.decode(r.readBytes(r.remaining()),
+				CsvFormatCodec.encodingOf(formatBytes).charset);
 		return CsvFormatCodec.read(formatBytes, bodies.size()).rebuild(bodies);
 	}
 

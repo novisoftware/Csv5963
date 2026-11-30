@@ -1,0 +1,585 @@
+package com.github.novisoftware.compress;
+
+import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+
+import com.github.novisoftware.compress.ColumnCodec.Kind;
+import com.github.novisoftware.compress.StandardDictionaries.Match;
+import com.github.novisoftware.csv.CsvDocument;
+import com.github.novisoftware.csv.CsvFormat;
+import com.github.novisoftware.csv.CsvFormatAnalyzer;
+import com.github.novisoftware.csv.CsvRawParser;
+
+/**
+ * 標準辞書と、列どうしの共有の自己検証テスト。 main で実行し、失敗があれば終了コード 1 で終わる。
+ */
+public class DictionaryTest {
+	private static int passed = 0;
+	private static int failed = 0;
+
+	private static final Charset UTF8 = Charset.forName("UTF-8");
+	private static final Charset MS932 = Charset.forName("MS932");
+	private static final Charset UTF16LE = Charset.forName("UTF-16LE");
+	private static final Charset UTF16BE = Charset.forName("UTF-16BE");
+
+	/** (ID, 版) ごとの項目の並びの CRC32。値を変えるときは、新しい版を追加する。 */
+	private static final long[][] FROZEN = {
+		{ 1, 1, 1501960507L },
+		{ 2, 1, 3234300211L },
+		{ 3, 1, 1761852767L },
+		{ 4, 1, 3973667521L },
+		{ 5, 1, 3910144589L },
+		{ 6, 1, 3881607939L },
+		{ 10, 1, 2524066754L },
+		{ 11, 1, 3539012670L },
+		{ 12, 1, 370569777L },
+		{ 13, 1, 3927681613L },
+		{ 14, 1, 3265207918L },
+		{ 20, 1, 4266451055L },
+		{ 21, 1, 971304389L },
+		{ 22, 1, 4064712100L },
+		{ 23, 1, 3615754691L },
+		{ 24, 1, 961035177L },
+		{ 30, 1, 3672962454L },
+		{ 31, 1, 1345870961L },
+		{ 40, 1, 2028850859L },
+		{ 41, 1, 171294310L },
+		{ 42, 1, 3573853504L },
+	};
+
+	private static void check(String name, boolean ok) {
+		if (ok) {
+			passed++;
+		}
+		else {
+			failed++;
+			System.out.println("FAIL: " + name);
+		}
+	}
+
+	private static boolean throwsIllegalArgument(Runnable r) {
+		try {
+			r.run();
+			return false;
+		} catch (IllegalArgumentException e) {
+			return true;
+		} catch (RuntimeException e) {
+			System.out.println("unexpected exception: " + e);
+			return false;
+		}
+	}
+
+	private static boolean same(List<byte[]> x, List<byte[]> y) {
+		if (x.size() != y.size()) {
+			return false;
+		}
+		for (int i = 0; i < x.size(); i++) {
+			if (!Arrays.equals(x.get(i), y.get(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean sameTable(List<List<byte[]>> x, List<List<byte[]>> y) {
+		if (x.size() != y.size()) {
+			return false;
+		}
+		for (int i = 0; i < x.size(); i++) {
+			if (!same(x.get(i), y.get(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static int unit(Charset charset) {
+		return charset.equals(UTF16LE) || charset.equals(UTF16BE) ? 2 : 1;
+	}
+
+	private static StandardDictionary dict(int id) {
+		return StandardDictionaries.get(id, 1);
+	}
+
+	/** 辞書の項目から、n 個の値 (項目の番号は乱数)。 */
+	private static List<byte[]> pick(Random random, StandardDictionary d, Charset charset, int n) {
+		byte[][] bytes = d.bytes(charset);
+		List<byte[]> values = new ArrayList<byte[]>();
+		for (int i = 0; i < n; i++) {
+			values.add(bytes[random.nextInt(bytes.length)]);
+		}
+		return values;
+	}
+
+	/** すべての項目を 1 回ずつ含み、残りは乱数。 */
+	private static List<byte[]> pickAll(Random random, StandardDictionary d, Charset charset, int n) {
+		List<byte[]> values = new ArrayList<byte[]>(Arrays.asList(d.bytes(charset)));
+		values.addAll(pick(random, d, charset, n - values.size()));
+		java.util.Collections.shuffle(values, random);
+		return values;
+	}
+
+	// ---- 辞書そのもの ----
+
+	private static void testDictionaries() {
+		Set<Integer> ids = new HashSet<Integer>();
+		boolean ok = true;
+		for (StandardDictionary d : StandardDictionaries.all()) {
+			boolean one = ids.add(d.id);
+			one &= new HashSet<String>(Arrays.asList(d.entries)).size() == d.entries.length;
+			for (String entry : d.entries) {
+				one &= !entry.isEmpty();
+			}
+			for (StandardDictionary other : StandardDictionaries.all()) {
+				if (other.family.equals(d.family)) {
+					one &= other.entries.length == d.entries.length;
+				}
+			}
+			if (!one) {
+				System.out.println("bad dictionary: " + d.id + " " + d.name);
+			}
+			ok &= one;
+		}
+		check("dictionaries: unique ids, entries and aligned families", ok);
+
+		check("prefecture sizes", dict(1).entries.length == 47 && dict(2).entries.length == 47 && dict(3).entries.length == 47
+				&& dict(4).entries.length == 47 && dict(5).entries.length == 47 && dict(6).entries.length == 47);
+		check("prefecture spot checks", dict(1).entries[12].equals("東京都") && dict(2).entries[12].equals("東京")
+				&& dict(3).entries[12].equals("13") && dict(4).entries[0].equals("1") && dict(5).entries[0].equals("JP-01")
+				&& dict(6).entries[12].equals("Tokyo") && dict(1).entries[46].equals("沖縄県") && dict(3).entries[46].equals("47")
+				&& dict(1).entries[0].equals("北海道") && dict(1).entries[25].equals("京都府") && dict(1).entries[26].equals("大阪府"));
+		check("weekday and month sizes", dict(10).entries.length == 7 && dict(14).entries.length == 7
+				&& dict(20).entries.length == 12 && dict(24).entries.length == 12);
+		check("weekday spot checks", dict(10).entries[0].equals("月") && dict(12).entries[6].equals("Sun")
+				&& dict(14).entries[0].equals("1"));
+		check("month spot checks", dict(20).entries[11].equals("12月") && dict(21).entries[0].equals("Jan")
+				&& dict(24).entries[8].equals("09"));
+		check("iso3166-1 alpha-2 has 249 codes", dict(30).entries.length == 249);
+		List<String> countries = Arrays.asList(dict(30).entries);
+		check("iso3166-1 spot checks", countries.contains("JP") && countries.contains("US") && countries.contains("ZW")
+				&& countries.contains("AD") && countries.contains("GB") && countries.contains("KR"));
+		List<String> currencies = Arrays.asList(dict(31).entries);
+		check("iso4217 spot checks", currencies.contains("JPY") && currencies.contains("USD") && currencies.contains("EUR")
+				&& currencies.size() > 150);
+		check("iso5218", dict(40).entries.length == 4 && dict(40).entries[3].equals("9") && dict(41).entries[1].equals("男性"));
+
+		// 全文字コードで、辞書の項目がすべて表せる (表せない項目は、辞書を使えない)
+		boolean representable = true;
+		for (StandardDictionary d : StandardDictionaries.all()) {
+			for (Charset charset : new Charset[] { UTF8, MS932, UTF16LE, UTF16BE }) {
+				for (byte[] b : d.bytes(charset)) {
+					representable &= b != null;
+				}
+			}
+		}
+		check("all entries are representable in UTF-8 / MS932 / UTF-16", representable);
+		check("ordinalOf", dict(1).ordinalOf("東京都".getBytes(UTF8), UTF8) == 12 && dict(1).ordinalOf("x".getBytes(UTF8), UTF8) == -1
+				&& dict(1).ordinalOf("東京都".getBytes(MS932), MS932) == 12);
+
+		// 項目の並びを固定する
+		boolean frozen = true;
+		for (long[] f : FROZEN) {
+			StandardDictionary d = StandardDictionaries.get((int) f[0], (int) f[1]);
+			frozen &= d != null && d.crc() == f[2];
+		}
+		boolean allFrozen = FROZEN.length == StandardDictionaries.all().size();
+		if (!allFrozen) {
+			for (StandardDictionary d : StandardDictionaries.all()) {
+				System.out.println("{ " + d.id + ", " + d.version + ", " + d.crc() + "L },");
+			}
+		}
+		check("dictionary contents are frozen", frozen && allFrozen);
+	}
+
+	// ---- 辞書を使った列 ----
+
+	private static void roundTrip(String name, Kind kind, List<byte[]> values, int unit, StandardDictionary d, Charset charset) {
+		try {
+			byte[] payload = ColumnCodec.encode(kind, values, unit, d, charset);
+			check(name + " " + kind, same(values, ColumnCodec.decode(payload, unit, charset)));
+		} catch (RuntimeException e) {
+			check(name + " " + kind + " (exception: " + e + ")", false);
+		}
+	}
+
+	private static void testColumns() {
+		Random random = new Random(31);
+		Charset[] charsets = { UTF8, MS932, UTF16LE, UTF16BE };
+		int[] ids = { 1, 2, 3, 5, 6, 10, 12, 20, 30, 31, 40, 42 };
+		for (Charset charset : charsets) {
+			int unit = unit(charset);
+			for (int id : ids) {
+				StandardDictionary d = dict(id);
+				List<byte[]> all = pickAll(random, d, charset, d.entries.length + 200);
+				List<byte[]> some = pick(random, d, charset, 150);
+				List<byte[]> few = new ArrayList<byte[]>();
+				for (int i = 0; i < 60; i++) {
+					few.add(d.bytes(charset)[i % 3]);
+				}
+				for (Kind kind : Kind.values()) {
+					if (kind != Kind.RAW) {
+						roundTrip(charset + " id " + id + " all", kind, all, unit, d, charset);
+						roundTrip(charset + " id " + id + " some", kind, some, unit, d, charset);
+						roundTrip(charset + " id " + id + " few", kind, few, unit, d, charset);
+					}
+				}
+			}
+		}
+
+		// 辞書にない値 (空の値を含む) が混ざる
+		for (Charset charset : charsets) {
+			StandardDictionary d = dict(1);
+			List<byte[]> mixed = new ArrayList<byte[]>(pick(random, d, charset, 100));
+			mixed.add(2, "不明".getBytes(charset));
+			mixed.add(5, new byte[0]);
+			mixed.add(9, "東京".getBytes(charset));
+			mixed.add(30, "不明".getBytes(charset));
+			for (Kind kind : Kind.values()) {
+				if (kind != Kind.RAW) {
+					roundTrip(charset + " mixed", kind, mixed, unit(charset), d, charset);
+				}
+			}
+		}
+		roundTrip("empty column", Kind.ENUM, new ArrayList<byte[]>(), 1, dict(1), UTF8);
+		roundTrip("empty column huffman", Kind.ENUM_HUFFMAN, new ArrayList<byte[]>(), 1, dict(1), UTF8);
+
+		// サイズ: 辞書を使うと、値の表の分が小さくなる
+		List<byte[]> all = pickAll(random, dict(1), UTF8, 1000);
+		int embedded = ColumnCodec.encode(Kind.ENUM, all, 1).length;
+		int withDict = ColumnCodec.encode(Kind.ENUM, all, 1, dict(1), UTF8).length;
+		System.out.println("47 prefecture names (UTF-8, 1000 records): embedded " + embedded + " bytes, dictionary " + withDict + " bytes");
+		check("dictionary saves the value table (" + withDict + " < " + embedded + " - 400)", withDict < embedded - 400);
+
+		List<byte[]> codes = pickAll(random, dict(3), UTF8, 1000);
+		int codesEmbedded = ColumnCodec.encode(Kind.ENUM, codes, 1).length;
+		int codesDict = ColumnCodec.encode(Kind.ENUM, codes, 1, dict(3), UTF8).length;
+		System.out.println("47 prefecture codes (UTF-8, 1000 records): embedded " + codesEmbedded + " bytes, dictionary " + codesDict + " bytes");
+		check("dictionary saves the code table", codesDict < codesEmbedded - 100);
+
+		List<byte[]> countryColumn = pick(random, dict(30), UTF8, 5000);
+		int countryEmbedded = ColumnCodec.encodeBest(countryColumn, 1).length;
+		int countryBest = ColumnCodec.encodeBest(countryColumn, 1, UTF8).length;
+		System.out.println("country codes (UTF-8, 5000 records): embedded " + countryEmbedded + " bytes, dictionary " + countryBest + " bytes");
+		check("best uses the dictionary for countries", countryBest < countryEmbedded);
+
+		// encodeBest の選択
+		byte[] best = ColumnCodec.encodeBest(all, 1, UTF8);
+		check("best picks a dictionary for prefecture names", (best[0] & ColumnCodec.DICT_FLAG) != 0);
+		check("best result decodes", same(all, ColumnCodec.decode(best, 1, UTF8)));
+		check("best without charset has no dictionary", (ColumnCodec.encodeBest(all, 1)[0] & ColumnCodec.DICT_FLAG) == 0);
+		List<byte[]> other = new ArrayList<byte[]>();
+		for (int i = 0; i < 300; i++) {
+			other.add(("item" + random.nextInt(50)).getBytes(UTF8));
+		}
+		check("best does not pick a dictionary for other values", (ColumnCodec.encodeBest(other, 1, UTF8)[0] & ColumnCodec.DICT_FLAG) == 0);
+
+		// 辞書のハフマン符号の並び: 符号長順の記号 (辞書の項目の番号 + 1)
+		List<byte[]> few = new ArrayList<byte[]>();
+		byte[][] pref = dict(1).bytes(UTF8);
+		for (int i = 0; i < 8; i++) {
+			few.add(pref[12]);	// 東京都
+		}
+		few.add(pref[0]);	// 北海道
+		few.add("不明".getBytes(UTF8));
+		byte[] huffman = ColumnCodec.encode(Kind.ENUM_HUFFMAN, few, 1, dict(1), UTF8);
+		// 形式 5 + 0x80, 辞書 1 版 1, N = 3, 最大符号長 2, 符号長 1: 1 個 / 2: 2 個, 東京都 (13), 北海道 (1), 0 + 不明, M = 10
+		check("huffman with a dictionary: header", huffman[0] == (byte) 0x85 && huffman[1] == 1 && huffman[2] == 1 && huffman[3] == 3
+				&& huffman[4] == 2 && huffman[5] == 1 && huffman[6] == 2 && huffman[7] == 13);
+		roundTrip("huffman layout", Kind.ENUM_HUFFMAN, few, 1, dict(1), UTF8);
+
+		// 復号の失敗
+		byte[] payload = ColumnCodec.encode(Kind.ENUM, all, 1, dict(1), UTF8);
+		check("decode without charset fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(payload, 1);
+			}
+		}));
+		check("decode with an unknown dictionary fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(new byte[] { (byte) 0x81, (byte) 0xE7, 0x07, 1, 0, 0, 0 }, 1, UTF8);
+			}
+		}));
+		check("decode with an unknown version fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(new byte[] { (byte) 0x81, 1, 2, 0, 0, 0 }, 1, UTF8);
+			}
+		}));
+		check("RAW with a dictionary fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.encode(Kind.RAW, all, 1, dict(1), UTF8);
+			}
+		}));
+
+		// 途中で切れた列、ごみのデータ
+		for (Kind kind : new Kind[] { Kind.ENUM, Kind.ENUM_RLE_WYLE_PACKED, Kind.ENUM_HUFFMAN, Kind.ENUM_HUFFMAN_RLE }) {
+			byte[] column = ColumnCodec.encode(kind, pick(random, dict(1), UTF8, 40), 1, dict(1), UTF8);
+			boolean truncated = true;
+			for (int len = 0; len < column.length; len++) {
+				byte[] prefix = Arrays.copyOf(column, len);
+				truncated &= throwsIllegalArgument(new Runnable() {
+					public void run() {
+						ColumnCodec.decode(prefix, 1, UTF8);
+					}
+				});
+			}
+			check("truncated dictionary column " + kind, truncated);
+		}
+		boolean noOther = true;
+		for (int i = 0; i < 5000; i++) {
+			byte[] junk = new byte[1 + random.nextInt(30)];
+			random.nextBytes(junk);
+			junk[0] = (byte) (random.nextInt(9) | 0x80);
+			if (junk.length > 2) {
+				junk[1] = (byte) (1 + random.nextInt(3));
+				junk[2] = 1;
+			}
+			try {
+				ColumnCodec.decode(junk, 1, UTF8);
+			} catch (IllegalArgumentException e) {
+				// 期待どおり
+			} catch (RuntimeException e) {
+				noOther = false;
+				System.out.println("unexpected: " + e);
+			}
+		}
+		check("junk dictionary columns", noOther);
+	}
+
+	// ---- 列どうしの共有 ----
+
+	private static List<List<Match>> matchesOf(List<List<byte[]>> columns, Charset charset) {
+		List<List<Match>> matches = new ArrayList<List<Match>>();
+		for (List<byte[]> column : columns) {
+			matches.add(StandardDictionaries.fullMatches(column, charset));
+		}
+		return matches;
+	}
+
+	/** 同じ項目の番号の列を、辞書 ids で作る。 */
+	private static List<List<byte[]>> alignedColumns(Random random, Charset charset, int rows, int... ids) {
+		int size = dict(ids[0]).entries.length;
+		int[] ordinals = new int[rows];
+		for (int i = 0; i < rows; i++) {
+			ordinals[i] = random.nextInt(size);
+		}
+		List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
+		for (int id : ids) {
+			byte[][] bytes = dict(id).bytes(charset);
+			List<byte[]> column = new ArrayList<byte[]>();
+			for (int ordinal : ordinals) {
+				column.add(bytes[ordinal]);
+			}
+			columns.add(column);
+		}
+		return columns;
+	}
+
+	private static void testLinks() {
+		Random random = new Random(41);
+
+		// 同じ内容の列
+		List<byte[]> a = pick(random, dict(1), UTF8, 50);
+		List<List<byte[]>> same = new ArrayList<List<byte[]>>();
+		same.add(a);
+		same.add(new ArrayList<byte[]>(a));
+		byte[] identical = ColumnLink.tryEncode(1, same, null);
+		check("identical column link", identical != null && Arrays.equals(identical, new byte[] { 9, 0, 0 }));
+		check("identical column link decodes", same(a, ColumnLink.decode(identical, 1, same.subList(0, 1), null)));
+
+		// 辞書の対応 (コードと名前)
+		List<List<byte[]>> columns = alignedColumns(random, UTF8, 80, 1, 3, 2, 6);
+		List<List<Match>> matches = matchesOf(columns, UTF8);
+		boolean linked = true;
+		for (int c = 1; c < columns.size(); c++) {
+			byte[] link = ColumnLink.tryEncode(c, columns, matches);
+			linked &= link != null && link[0] == 9 && link[1] == 0 && link.length == 6;
+			linked &= link != null && same(columns.get(c), ColumnLink.decode(link, c, columns.subList(0, c), UTF8));
+		}
+		check("dictionary column links", linked);
+
+		// 全部の項目が現れなくても、対応する列に導ける
+		List<List<byte[]>> small = alignedColumns(random, MS932, 5, 1, 3);
+		byte[] smallLink = ColumnLink.tryEncode(1, small, matchesOf(small, MS932));
+		check("link for a few values (MS932)", smallLink != null && same(small.get(1), ColumnLink.decode(smallLink, 1, small.subList(0, 1), MS932)));
+
+		// 対応していない列 (順序が違う) には、リンクしない
+		List<List<byte[]>> shuffled = alignedColumns(random, UTF8, 80, 1, 3);
+		java.util.Collections.reverse(shuffled.get(1));
+		check("no link for different orders", ColumnLink.tryEncode(1, shuffled, matchesOf(shuffled, UTF8)) == null);
+
+		// 別の family
+		List<List<byte[]>> unrelated = new ArrayList<List<byte[]>>();
+		unrelated.add(pick(random, dict(1), UTF8, 30));
+		unrelated.add(pick(random, dict(10), UTF8, 30));
+		check("no link between different families", ColumnLink.tryEncode(1, unrelated, matchesOf(unrelated, UTF8)) == null);
+
+		// 不正なリンク
+		check("link to a later column fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(new byte[] { 9, 1, 0 }, 1, same.subList(0, 1), null);
+			}
+		}));
+		check("dictionary link without charset fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(new byte[] { 9, 0, 1, 1, 3, 1 }, 1, columns.subList(0, 1), null);
+			}
+		}));
+		check("link between different families fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(new byte[] { 9, 0, 1, 1, 10, 1 }, 1, columns.subList(0, 1), UTF8);
+			}
+		}));
+
+		// 表全体
+		int rows = 300;
+		for (Charset charset : new Charset[] { UTF8, MS932, UTF16LE }) {
+			List<List<byte[]>> data = alignedColumns(random, charset, rows, 1, 3, 2, 6, 5);
+			data.add(new ArrayList<byte[]>(data.get(1)));	// コードの列と同じ内容
+			List<byte[]> note = new ArrayList<byte[]>();
+			for (int i = 0; i < rows; i++) {
+				note.add(("note" + random.nextInt(100000)).getBytes(charset));
+			}
+			data.add(note);
+
+			List<List<byte[]>> bodies = new ArrayList<List<byte[]>>();
+			List<byte[]> header = new ArrayList<byte[]>();
+			for (int c = 0; c < data.size(); c++) {
+				header.add(("col" + c).getBytes(charset));
+			}
+			bodies.add(header);
+			for (int r = 0; r < rows; r++) {
+				List<byte[]> record = new ArrayList<byte[]>();
+				for (List<byte[]> column : data) {
+					record.add(column.get(r));
+				}
+				bodies.add(record);
+			}
+
+			for (boolean separate : new boolean[] { true, false }) {
+				byte[] shared = ColumnarTable.encode(bodies, unit(charset), separate, null, charset);
+				check(charset + " table with shared columns (separate " + separate + ")",
+						sameTable(bodies, ColumnarTable.decode(shared, charset)));
+			}
+			byte[] shared = ColumnarTable.encode(bodies, unit(charset), true, null, charset);
+			byte[] plain = ColumnarTable.encode(bodies, unit(charset), true, null);
+			System.out.println(charset + " table, 7 columns (5 prefecture variants, 1 copy, 1 text) x 300 rows: "
+					+ plain.length + " bytes without charset, " + shared.length + " bytes with dictionaries and links");
+			check(charset + " dictionaries and links make the table smaller", shared.length < plain.length * 0.75);
+		}
+	}
+
+	private static void testRandomTables() {
+		Random random = new Random(51);
+		Charset[] charsets = { UTF8, MS932, UTF16LE, UTF16BE };
+		int[][] families = { { 1, 2, 3, 4, 5, 6 }, { 10, 11, 12, 13, 14 }, { 20, 21, 22, 23, 24 }, { 40, 41, 42 } };
+		boolean ok = true;
+		for (int iteration = 0; iteration < 3000; iteration++) {
+			Charset charset = charsets[random.nextInt(charsets.length)];
+			int unit = unit(charset);
+			int rows = random.nextInt(30);
+			int[] ids = families[random.nextInt(families.length)];
+			int columnCount = 1 + random.nextInt(5);
+
+			List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
+			List<List<byte[]>> shared = alignedColumns(random, charset, rows, ids);
+			for (int c = 0; c < columnCount; c++) {
+				switch (random.nextInt(4)) {
+				case 0:
+					columns.add(shared.get(random.nextInt(shared.size())));
+					break;
+				case 1:
+					columns.add(pick(random, dict(ids[random.nextInt(ids.length)]), charset, rows));
+					break;
+				case 2:
+					columns.add(c > 0 ? new ArrayList<byte[]>(columns.get(random.nextInt(c))) : pick(random, dict(ids[0]), charset, rows));
+					break;
+				default:
+					List<byte[]> text = new ArrayList<byte[]>();
+					for (int i = 0; i < rows; i++) {
+						text.add(("v" + random.nextInt(5)).getBytes(charset));
+					}
+					columns.add(text);
+				}
+			}
+
+			List<List<byte[]>> bodies = new ArrayList<List<byte[]>>();
+			for (int r = 0; r < rows; r++) {
+				List<byte[]> record = new ArrayList<byte[]>();
+				for (int c = 0; c < columnCount; c++) {
+					if (random.nextInt(15) != 0) {
+						record.add(columns.get(c).get(r));
+					}
+					else {
+						break;	// 列数が少ないレコード
+					}
+				}
+				bodies.add(record);
+			}
+
+			try {
+				byte[] data = ColumnarTable.encode(bodies, unit, random.nextBoolean(), null, charset);
+				ok &= sameTable(bodies, ColumnarTable.decode(data, charset));
+			} catch (RuntimeException e) {
+				ok = false;
+				System.out.println("random table #" + iteration + " " + charset + ": " + e);
+			}
+		}
+		check("random tables with dictionaries and links", ok);
+	}
+
+	// ---- 圧縮・展開 ----
+
+	private static void testCompressor() {
+		Random random = new Random(61);
+		StringBuilder sb = new StringBuilder("code,name,short,romaji\r\n");
+		byte[][] names = new byte[0][];
+		for (int i = 0; i < 1000; i++) {
+			int o = random.nextInt(47);
+			sb.append(dict(3).entries[o]).append(',').append(dict(1).entries[o]).append(',').append(dict(2).entries[o])
+				.append(',').append(dict(6).entries[o]).append("\r\n");
+		}
+		String text = sb.toString();
+		for (String[] encoding : new String[][] { { "UTF-8", "UTF-8" }, { "MS932", "MS932" } }) {
+			byte[] csv = text.getBytes(Charset.forName(encoding[1]));
+			byte[] packed = CsvCompressor.compress(csv, encoding[0]);
+			check(encoding[0] + " prefecture csv round trip", Arrays.equals(CsvCompressor.decompress(packed), csv));
+			System.out.println(encoding[0] + " prefecture csv: " + csv.length + " -> " + packed.length + " bytes");
+			check(encoding[0] + " prefecture csv is small", packed.length < csv.length / 8);
+		}
+
+		byte[] bom = new byte[] { (byte) 0xFF, (byte) 0xFE };
+		byte[] utf16 = text.getBytes(UTF16LE);
+		byte[] csv16 = new byte[bom.length + utf16.length];
+		System.arraycopy(bom, 0, csv16, 0, bom.length);
+		System.arraycopy(utf16, 0, csv16, bom.length, utf16.length);
+		byte[] packed16 = CsvCompressor.compress(csv16, "UTF-16");
+		check("UTF-16 prefecture csv round trip", Arrays.equals(CsvCompressor.decompress(packed16), csv16));
+		System.out.println("UTF-16 prefecture csv: " + csv16.length + " -> " + packed16.length + " bytes");
+
+		// 辞書にない値が混ざる、辞書と似た値 (短縮名と正式名の混在)
+		StringBuilder mixed = new StringBuilder("name\r\n");
+		for (int i = 0; i < 500; i++) {
+			mixed.append(random.nextBoolean() ? dict(1).entries[random.nextInt(47)] : dict(2).entries[random.nextInt(47)]).append("\r\n");
+		}
+		byte[] mixedCsv = mixed.toString().getBytes(UTF8);
+		check("mixed prefecture names round trip", Arrays.equals(CsvCompressor.decompress(CsvCompressor.compress(mixedCsv, "UTF-8")), mixedCsv));
+	}
+
+	public static void main(String[] args) {
+		testDictionaries();
+		testColumns();
+		testLinks();
+		testRandomTables();
+		testCompressor();
+
+		System.out.println("passed: " + passed + ", failed: " + failed);
+		if (failed > 0) {
+			System.exit(1);
+		}
+	}
+}

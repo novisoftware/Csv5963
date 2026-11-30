@@ -1,7 +1,10 @@
 package com.github.novisoftware.compress;
 
+import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
+
+import com.github.novisoftware.compress.StandardDictionaries.Match;
 
 /**
  * 表 (レコード × 項目の本文) を、列ごとにまとめて (カラムナー形式で) 保存する。
@@ -14,7 +17,7 @@ import java.util.List;
  * 形 (レコードごとの列数を、(列数, 連続するレコード数) の組で): 組の数, [列数, 個数] × 組の数
  * 別枠の 1 行目: [長さ, バイト列] × (1 行目の列数)
  * 列数 (別枠にした行を除く、レコードの最大の列数)
- * 列ごと: 長さ, ColumnCodec の符号化結果
+ * 列ごと: 長さ, ColumnCodec の符号化結果 (または、ColumnLink: 前の列から導ける列への参照)
  * </pre>
  */
 public final class ColumnarTable {
@@ -24,13 +27,20 @@ public final class ColumnarTable {
 	private static final int VERSION = 1;
 	private static final int MAX_COLUMNS = 1 << 20;
 
+	public static byte[] encode(List<List<byte[]>> bodies, int unit, boolean separateFirst, ColumnCodec.Kind forced) {
+		return encode(bodies, unit, separateFirst, forced, null);
+	}
+
 	/**
 	 * @param bodies レコードごとの、項目の本文。空行は空のリスト。レコードごとに列数が違ってもよい。
 	 * @param unit 文字コードの 1 単位のバイト数 (1 または 2)
 	 * @param separateFirst 1 行目を、列とは別の枠に保存する
-	 * @param forced 全列にこの形式を使う。null なら、列ごとに最小のものを選ぶ。列挙で書けない列は RAW になる。
+	 * @param forced 全列にこの形式を使う (標準辞書と列の共有は使わない)。null なら、列ごとに最小のものを選ぶ。列挙で書けない列は RAW になる。
+	 * @param charset 指定すると、標準辞書を使う形式と、列どうしの共有 (前の列から導ける列) も候補にする。
+	 * 復号でも同じ charset が必要。
 	 */
-	public static byte[] encode(List<List<byte[]>> bodies, int unit, boolean separateFirst, ColumnCodec.Kind forced) {
+	public static byte[] encode(List<List<byte[]>> bodies, int unit, boolean separateFirst, ColumnCodec.Kind forced,
+			Charset charset) {
 		if (unit != 1 && unit != 2) {
 			throw new IllegalArgumentException("unit must be 1 or 2");
 		}
@@ -71,6 +81,7 @@ public final class ColumnarTable {
 		}
 		w.writeVarint(maxColumns);
 
+		List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
 		for (int c = 0; c < maxColumns; c++) {
 			List<byte[]> values = new ArrayList<byte[]>();
 			for (int r = dataStart; r < n; r++) {
@@ -79,9 +90,26 @@ public final class ColumnarTable {
 					values.add(record.get(c));
 				}
 			}
-			byte[] payload = forced == null
-					? ColumnCodec.encodeBest(values, unit)
-					: ColumnCodec.encodeOrRaw(forced, values, unit);
+			columns.add(values);
+		}
+
+		boolean share = forced == null;
+		List<List<Match>> matches = null;
+		if (share && charset != null) {
+			matches = new ArrayList<List<Match>>();
+			for (List<byte[]> values : columns) {
+				matches.add(StandardDictionaries.fullMatches(values, charset));
+			}
+		}
+
+		for (int c = 0; c < maxColumns; c++) {
+			List<byte[]> values = columns.get(c);
+			byte[] payload = share ? ColumnLink.tryEncode(c, columns, matches) : null;
+			if (payload == null) {
+				payload = forced == null
+						? ColumnCodec.encodeBest(values, unit, charset)
+						: ColumnCodec.encodeOrRaw(forced, values, unit);
+			}
 			w.writeLengthPrefixed(payload);
 		}
 
@@ -89,6 +117,13 @@ public final class ColumnarTable {
 	}
 
 	public static List<List<byte[]>> decode(byte[] data) {
+		return decode(data, null);
+	}
+
+	/**
+	 * @param charset 標準辞書を使った列や、辞書で共有した列の復号に必要。使っていない表では null でよい。
+	 */
+	public static List<List<byte[]>> decode(byte[] data, Charset charset) {
 		ByteReader r = new ByteReader(data, 0);
 		int head = r.readByte();
 		if (head >> 4 != VERSION || (head & 0x0C) != 0) {
@@ -135,9 +170,13 @@ public final class ColumnarTable {
 		}
 
 		// 列ごとに復号して、レコードの順に、項目を戻す。列 c を持つレコードは、列の値を先頭から順に使う。
+		List<List<byte[]>> decoded = new ArrayList<List<byte[]>>();
 		for (int c = 0; c < maxColumns; c++) {
 			byte[] payload = r.readLengthPrefixed();
-			List<byte[]> values = ColumnCodec.decode(payload, unit);
+			List<byte[]> values = ColumnLink.isLink(payload)
+					? ColumnLink.decode(payload, c, decoded, charset)
+					: ColumnCodec.decode(payload, unit, charset);
+			decoded.add(values);
 			int next = 0;
 			for (int i = dataStart; i < n; i++) {
 				if (counts[i] > c) {

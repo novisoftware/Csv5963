@@ -1,7 +1,10 @@
 package com.github.novisoftware.compress;
 
+import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -9,17 +12,24 @@ import java.util.Map;
 /**
  * 1 列分の値 (レコード順のバイト列) の符号化・復号。
  *
- * 形式は 3 種類。先頭の 1 バイトが形式の番号。
+ * 先頭の 1 バイトが形式の番号 (最上位ビットは、値の表を標準辞書で持つ印)。
  * <pre>
  * RAW      : レコード数, [長さ, バイト列] × レコード数
  * ENUM     : N, ゼロ終端の文字列 × N, レコード数, 各レコードの値の番号を N 進数の桁として、バイナリにしたもの
  * ENUM_RLE : N, ゼロ終端の文字列 × N, レコード数, ラン長 (レコード数に達するまで), 各ランの値の番号を N 進数の桁として、バイナリにしたもの
  * ENUM_HUFFMAN : N, [N が 2 以上なら 最大符号長, 符号長ごとの記号の数], ゼロ終端の文字列 × N (符号長、出現順の順), レコード数, [正準ハフマン符号のビット列]
- * ENUM_HUFFMAN_RLE : ENUM_HUFFMAN のレコード数の後にラン長のリストがあり、ハフマン符号のビット列はランごとの値 (レコードごとではない)
+ * ENUM_HUFFMAN_RLE : ENUM_HUFFMAN のレコード数の後にラン長のリストがあり、ハフマン符号のビット列はランごとの値 (レコードごとではなく)
  * </pre>
  * ENUM_RLE はラン長をガンマ符号、ENUM_RLE_WYLE は Wyle 符号、ENUM_RLE_WYLE_PACKED は使われない符号語を詰めた Wyle 符号で、
  * ビット単位で書き、最後にバイト境界へ揃える。
  * 文字列のゼロ終端は、unit バイト (UTF-16 は 2 バイト) の 0 で表す。
+ *
+ * 標準辞書を使う場合は、形式の番号の後に、辞書の ID と版を書き、値の表 (N と文字列) を次のように置き換える。
+ * <pre>
+ * ENUM 系: 使われた辞書の項目の数, [全部でなければ 項目の番号 (間隔の可変長整数、または、ビットの並び)],
+ *          辞書にない値の数, ゼロ終端の文字列 × 辞書にない値の数
+ * ENUM_HUFFMAN 系: N, [最大符号長, 符号長ごとの記号の数], 記号 × N (符号長順。辞書の項目の番号 + 1、または、0 とゼロ終端の文字列)
+ * </pre>
  */
 public final class ColumnCodec {
 	private ColumnCodec() {
@@ -60,46 +70,65 @@ public final class ColumnCodec {
 
 	static final int MAX_RECORDS = 1 << 24;
 
-	private static final class Key {
-		final byte[] bytes;
-		final int hash;
+	/** 形式の番号のバイトのうち、値の表を標準辞書で持つ印。 */
+	static final int DICT_FLAG = 0x80;
 
-		Key(byte[] bytes) {
-			this.bytes = bytes;
-			this.hash = Arrays.hashCode(bytes);
-		}
-
-		@Override
-		public int hashCode() {
-			return hash;
-		}
-
-		@Override
-		public boolean equals(Object o) {
-			return o instanceof Key && Arrays.equals(bytes, ((Key) o).bytes);
-		}
-	}
-
-	/** 値の種類 (出現順) と、各レコードの値の番号。 */
+	/** 値の種類 (記号) と、各レコードの記号の番号。 */
 	private static final class EnumTable {
 		final List<byte[]> distinct = new ArrayList<byte[]>();
+
+		/** 記号ごとの、標準辞書の項目の番号。辞書にない値は -1。辞書の項目が、辞書の並びで先に並ぶ。 */
+		int[] dictIndex;
+
 		int[] digits;
 	}
 
-	private static EnumTable buildTable(List<byte[]> values) {
-		EnumTable table = new EnumTable();
-		Map<Key, Integer> index = new HashMap<Key, Integer>();
-		table.digits = new int[values.size()];
+	/**
+	 * 値の種類の表を作る。標準辞書を使う場合は、辞書にある値を辞書の並びで先に置き、続けて、辞書にない値を出現順に置く。
+	 */
+	private static EnumTable buildTable(List<byte[]> values, StandardDictionary dict, Charset charset) {
+		List<byte[]> first = new ArrayList<byte[]>();
+		int[] firstDigits = new int[values.size()];
+		Map<ByteKey, Integer> seen = new HashMap<ByteKey, Integer>();
 		for (int i = 0; i < values.size(); i++) {
 			byte[] v = values.get(i);
-			Key key = new Key(v);
-			Integer d = index.get(key);
+			ByteKey key = new ByteKey(v);
+			Integer d = seen.get(key);
 			if (d == null) {
-				d = table.distinct.size();
-				index.put(key, d);
-				table.distinct.add(v);
+				d = first.size();
+				seen.put(key, d);
+				first.add(v);
 			}
-			table.digits[i] = d;
+			firstDigits[i] = d;
+		}
+
+		int n = first.size();
+		final int[] ordinal = new int[n];
+		List<Integer> order = new ArrayList<Integer>();
+		List<Integer> extras = new ArrayList<Integer>();
+		for (int i = 0; i < n; i++) {
+			ordinal[i] = dict == null ? -1 : dict.ordinalOf(first.get(i), charset);
+			(ordinal[i] >= 0 ? order : extras).add(i);
+		}
+		Collections.sort(order, new Comparator<Integer>() {
+			public int compare(Integer a, Integer b) {
+				return ordinal[a] - ordinal[b];
+			}
+		});
+		order.addAll(extras);
+
+		EnumTable table = new EnumTable();
+		table.dictIndex = new int[n];
+		int[] newIndex = new int[n];
+		for (int pos = 0; pos < n; pos++) {
+			int old = order.get(pos);
+			newIndex[old] = pos;
+			table.distinct.add(first.get(old));
+			table.dictIndex[pos] = ordinal[old];
+		}
+		table.digits = new int[values.size()];
+		for (int i = 0; i < values.size(); i++) {
+			table.digits[i] = newIndex[firstDigits[i]];
 		}
 		return table;
 	}
@@ -124,28 +153,40 @@ public final class ColumnCodec {
 		return true;
 	}
 
+	/** 文字列として書くのは、辞書にない値だけ。 */
 	private static boolean eligible(EnumTable table, int unit) {
 		if (table.distinct.size() > MAX_ENUM_VALUES) {
 			return false;
 		}
-		for (byte[] v : table.distinct) {
-			if (!isTerminable(v, unit)) {
+		for (int i = 0; i < table.distinct.size(); i++) {
+			if (table.dictIndex[i] < 0 && !isTerminable(table.distinct.get(i), unit)) {
 				return false;
 			}
 		}
 		return true;
 	}
 
-	/** 列挙 (ENUM / ENUM_RLE) の形式で書けるか。 */
+	/** 列挙 (ENUM / ENUM_RLE / ENUM_HUFFMAN) の形式で書けるか。 */
 	public static boolean canEnumerate(List<byte[]> values, int unit) {
-		return eligible(buildTable(values), unit);
+		return eligible(buildTable(values, null, null), unit);
 	}
 
 	public static byte[] encode(Kind kind, List<byte[]> values, int unit) {
+		return encode(kind, values, unit, null, null);
+	}
+
+	/**
+	 * 値の表を標準辞書で持つ形で符号化する。dict が null なら、値の表を列に持つ。
+	 * 辞書の項目は、charset でエンコードしたバイト列と一致する値に使う。
+	 */
+	public static byte[] encode(Kind kind, List<byte[]> values, int unit, StandardDictionary dict, Charset charset) {
 		ByteWriter w = new ByteWriter();
-		w.writeByte(kind.id);
+		w.writeByte(kind.id | (dict != null ? DICT_FLAG : 0));
 
 		if (kind == Kind.RAW) {
+			if (dict != null) {
+				throw new IllegalArgumentException("RAW has no value table");
+			}
 			w.writeVarint(values.size());
 			for (byte[] v : values) {
 				w.writeLengthPrefixed(v);
@@ -153,20 +194,21 @@ public final class ColumnCodec {
 			return w.toByteArray();
 		}
 
-		EnumTable table = buildTable(values);
+		EnumTable table = buildTable(values, dict, charset);
 		if (!eligible(table, unit)) {
 			throw new IllegalArgumentException("this column cannot be written as an enumeration");
 		}
+		if (dict != null) {
+			w.writeVarint(dict.id);
+			w.writeVarint(dict.version);
+		}
 
 		if (kind.huffman) {
-			writeHuffman(w, table, values.size(), unit, kind);
+			writeHuffman(w, table, values.size(), unit, kind, dict);
 			return w.toByteArray();
 		}
 
-		w.writeVarint(table.distinct.size());
-		for (byte[] v : table.distinct) {
-			w.writeZeroTerminated(v, unit);
-		}
+		writeTable(w, table, unit, dict);
 		w.writeVarint(values.size());
 
 		int n = table.distinct.size();
@@ -175,53 +217,104 @@ public final class ColumnCodec {
 			return w.toByteArray();
 		}
 
-		// ランレングス: 同じ値が続く部分を、(ラン長, 値の番号) にする。
-		BitWriter bits = new BitWriter();
-		int[] runDigits = new int[table.digits.length];
-		int runs = 0;
-		int i = 0;
-		while (i < table.digits.length) {
-			int j = i + 1;
-			while (j < table.digits.length && table.digits[j] == table.digits[i]) {
-				j++;
-			}
-			kind.run.write(bits, j - i);
-			runDigits[runs++] = table.digits[i];
-			i = j;
-		}
-		w.writeBytes(bits.toByteArray());
-		w.writeBytes(NaryCodec.toBytes(Arrays.copyOf(runDigits, runs), n));
+		int[][] runs = runsOf(table.digits);
+		writeRuns(w, kind, runs[0]);
+		w.writeBytes(NaryCodec.toBytes(runs[1], n));
 		return w.toByteArray();
 	}
 
-	/**
-	 * 使える形式のうち、書き出したサイズが最小のものを選んで符号化する (同じなら RAW を優先)。
-	 */
-	public static byte[] encodeBest(List<byte[]> values, int unit) {
-		byte[] best = encode(Kind.RAW, values, unit);
-		if (!canEnumerate(values, unit)) {
-			return best;
-		}
-		for (Kind kind : Kind.values()) {
-			if (kind == Kind.RAW) {
-				continue;
+	/** 値の表を書く (ENUM 系)。 */
+	private static void writeTable(ByteWriter w, EnumTable t, int unit, StandardDictionary dict) {
+		int n = t.distinct.size();
+		if (dict == null) {
+			w.writeVarint(n);
+			for (byte[] v : t.distinct) {
+				w.writeZeroTerminated(v, unit);
 			}
-			byte[] candidate = encode(kind, values, unit);
-			if (candidate.length < best.length) {
-				best = candidate;
+			return;
+		}
+
+		int used = 0;
+		while (used < n && t.dictIndex[used] >= 0) {
+			used++;
+		}
+		int size = dict.entries.length;
+		w.writeVarint(used);
+		if (used < size) {
+			int bitmapBytes = (size + 7) / 8;
+			if (used <= bitmapBytes) {
+				int prev = -1;
+				for (int i = 0; i < used; i++) {
+					w.writeVarint(t.dictIndex[i] - prev - 1);
+					prev = t.dictIndex[i];
+				}
+			}
+			else {
+				byte[] bitmap = new byte[bitmapBytes];
+				for (int i = 0; i < used; i++) {
+					bitmap[t.dictIndex[i] >> 3] |= 1 << (t.dictIndex[i] & 7);
+				}
+				w.writeBytes(bitmap);
 			}
 		}
-		return best;
+		w.writeVarint(n - used);
+		for (int i = used; i < n; i++) {
+			w.writeZeroTerminated(t.distinct.get(i), unit);
+		}
 	}
 
-	/**
-	 * 形式を指定して符号化する。指定した形式で書けない場合は RAW にする。
-	 */
-	public static byte[] encodeOrRaw(Kind kind, List<byte[]> values, int unit) {
-		if (kind != Kind.RAW && !canEnumerate(values, unit)) {
-			kind = Kind.RAW;
+	private static byte[] entry(byte[][] entries, long i) {
+		if (i < 0 || i >= entries.length || entries[(int) i] == null) {
+			throw new IllegalArgumentException("bad dictionary entry: " + i);
 		}
-		return encode(kind, values, unit);
+		return entries[(int) i];
+	}
+
+	private static List<byte[]> readTable(ByteReader r, int unit, StandardDictionary dict, Charset charset) {
+		List<byte[]> table = new ArrayList<byte[]>();
+		if (dict == null) {
+			int n = r.readCount(Math.min(MAX_ENUM_VALUES, r.remaining()));
+			for (int i = 0; i < n; i++) {
+				table.add(r.readZeroTerminated(unit));
+			}
+			return table;
+		}
+
+		byte[][] entries = dict.bytes(charset);
+		int size = entries.length;
+		int used = r.readCount(size);
+		if (used == size) {
+			for (int i = 0; i < size; i++) {
+				table.add(entry(entries, i));
+			}
+		}
+		else if (used <= (size + 7) / 8) {
+			long index = -1;
+			for (int i = 0; i < used; i++) {
+				index += 1 + r.readCount(size);
+				table.add(entry(entries, index));
+			}
+		}
+		else {
+			byte[] bitmap = r.readBytes((size + 7) / 8);
+			for (int i = 0; i < size; i++) {
+				if ((bitmap[i >> 3] >> (i & 7) & 1) != 0) {
+					table.add(entry(entries, i));
+				}
+			}
+			if (table.size() != used) {
+				throw new IllegalArgumentException("bad dictionary entries");
+			}
+		}
+
+		int extra = r.readCount(Math.min(MAX_ENUM_VALUES, r.remaining()));
+		for (int i = 0; i < extra; i++) {
+			table.add(r.readZeroTerminated(unit));
+		}
+		if (table.size() > MAX_ENUM_VALUES) {
+			throw new IllegalArgumentException("too many values");
+		}
+		return table;
 	}
 
 	/** 同じ記号が続く部分をランにして、{ラン長, ランの記号} を返す。 */
@@ -254,10 +347,10 @@ public final class ColumnCodec {
 	}
 
 	/**
-	 * 正準ハフマン符号で、値の種類を書く。ランレングスの形式では、ラン長のリストと、ランごとの値のハフマン符号のリストを、それぞれ 1 つずつ持つ。
+	 * 正準ハフマン符号で、値の種類を書く。ランレングスの形式では、ランの長さのリストと、ランごとの値のハフマン符号のリストを、それぞれ 1 つずつ持つ。
 	 * 種類が 1 つ以下なら、ハフマン符号のビット列は無し。
 	 */
-	private static void writeHuffman(ByteWriter w, EnumTable table, int m, int unit, Kind kind) {
+	private static void writeHuffman(ByteWriter w, EnumTable table, int m, int unit, Kind kind, StandardDictionary dict) {
 		int n = table.distinct.size();
 		w.writeVarint(n);
 
@@ -269,49 +362,58 @@ public final class ColumnCodec {
 			symbols = runs[1];
 		}
 
-		if (n < 2) {
-			for (byte[] v : table.distinct) {
-				w.writeZeroTerminated(v, unit);
+		int[] lens = new int[n];
+		int[] order = new int[n];
+		if (n >= 2) {
+			long[] freq = new long[n];
+			for (int d : symbols) {
+				freq[d]++;
 			}
-			w.writeVarint(m);
-			writeRuns(w, kind, runLengths);
-			return;
+			lens = Huffman.lengths(freq);
+			int maxLen = 0;
+			for (int len : lens) {
+				maxLen = Math.max(maxLen, len);
+			}
+			if (maxLen > Huffman.MAX_LENGTH) {
+				throw new IllegalStateException("Huffman code too long");
+			}
+			int[] counts = Huffman.counts(lens, maxLen);
+			order = Huffman.order(lens, counts);
+			w.writeVarint(maxLen);
+			for (int len = 1; len <= maxLen; len++) {
+				w.writeVarint(counts[len]);
+			}
+		}
+		else {
+			for (int i = 0; i < n; i++) {
+				order[i] = i;
+			}
 		}
 
-		long[] freq = new long[n];
-		for (int d : symbols) {
-			freq[d]++;
-		}
-		int[] lens = Huffman.lengths(freq);
-		int maxLen = 0;
-		for (int len : lens) {
-			maxLen = Math.max(maxLen, len);
-		}
-		if (maxLen > Huffman.MAX_LENGTH) {
-			throw new IllegalStateException("Huffman code too long");
-		}
-		int[] counts = Huffman.counts(lens, maxLen);
-		int[] order = Huffman.order(lens, counts);
-
-		w.writeVarint(maxLen);
-		for (int len = 1; len <= maxLen; len++) {
-			w.writeVarint(counts[len]);
-		}
 		for (int symbol : order) {
+			if (dict != null && table.dictIndex[symbol] >= 0) {
+				w.writeVarint(table.dictIndex[symbol] + 1);
+				continue;
+			}
+			if (dict != null) {
+				w.writeVarint(0);
+			}
 			w.writeZeroTerminated(table.distinct.get(symbol), unit);
 		}
 		w.writeVarint(m);
 		writeRuns(w, kind, runLengths);
 
-		long[] codes = Huffman.codes(lens, order);
-		BitWriter bits = new BitWriter();
-		for (int d : symbols) {
-			bits.writeBits(codes[d], lens[d]);
+		if (n >= 2) {
+			long[] codes = Huffman.codes(lens, order);
+			BitWriter bits = new BitWriter();
+			for (int d : symbols) {
+				bits.writeBits(codes[d], lens[d]);
+			}
+			w.writeBytes(bits.toByteArray());
 		}
-		w.writeBytes(bits.toByteArray());
 	}
 
-	private static List<byte[]> readHuffman(ByteReader r, int unit, Kind kind) {
+	private static List<byte[]> readHuffman(ByteReader r, int unit, Kind kind, StandardDictionary dict, Charset charset) {
 		int n = r.readCount(Math.min(MAX_ENUM_VALUES, r.remaining()));
 		int[] counts = null;
 		int maxLen = 0;
@@ -327,9 +429,11 @@ public final class ColumnCodec {
 			Huffman.validate(counts, maxLen, n);
 		}
 
+		byte[][] entries = dict == null ? null : dict.bytes(charset);
 		List<byte[]> table = new ArrayList<byte[]>(n);
 		for (int i = 0; i < n; i++) {
-			table.add(r.readZeroTerminated(unit));
+			int ref = dict == null ? 0 : r.readCount(entries.length + 1L);
+			table.add(ref > 0 ? entry(entries, ref - 1) : r.readZeroTerminated(unit));
 		}
 		int m = r.readCount(MAX_RECORDS);
 		if (m > 0 && n == 0) {
@@ -381,11 +485,87 @@ public final class ColumnCodec {
 		return result;
 	}
 
-	public static List<byte[]> decode(byte[] payload, int unit) {
-		ByteReader r = new ByteReader(payload, 0);
-		Kind kind = Kind.of(r.readByte());
-		List<byte[]> result;
+	/**
+	 * 使える形式のうち、書き出したサイズが最小のものを選んで符号化する (同じなら RAW を優先)。
+	 */
+	public static byte[] encodeBest(List<byte[]> values, int unit) {
+		return encodeBest(values, unit, null);
+	}
 
+	/**
+	 * charset を指定すると、標準辞書を使う形式も候補にする。
+	 */
+	public static byte[] encodeBest(List<byte[]> values, int unit, Charset charset) {
+		byte[] best = encode(Kind.RAW, values, unit);
+		EnumTable plain = buildTable(values, null, null);
+
+		if (eligible(plain, unit)) {
+			for (Kind kind : Kind.values()) {
+				if (kind != Kind.RAW) {
+					byte[] candidate = encode(kind, values, unit);
+					if (candidate.length < best.length) {
+						best = candidate;
+					}
+				}
+			}
+		}
+
+		if (charset != null) {
+			for (StandardDictionary dict : StandardDictionaries.candidates(plain.distinct, charset)) {
+				for (Kind kind : Kind.values()) {
+					if (kind == Kind.RAW) {
+						continue;
+					}
+					try {
+						byte[] candidate = encode(kind, values, unit, dict, charset);
+						if (candidate.length < best.length) {
+							best = candidate;
+						}
+					} catch (IllegalArgumentException e) {
+						// 辞書にない値を、ゼロ終端の文字列にできない
+						break;
+					}
+				}
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * 形式を指定して符号化する。指定した形式で書けない場合は RAW にする。
+	 */
+	public static byte[] encodeOrRaw(Kind kind, List<byte[]> values, int unit) {
+		if (kind != Kind.RAW && !canEnumerate(values, unit)) {
+			kind = Kind.RAW;
+		}
+		return encode(kind, values, unit);
+	}
+
+	public static List<byte[]> decode(byte[] payload, int unit) {
+		return decode(payload, unit, null);
+	}
+
+	/**
+	 * @param charset 標準辞書を使った列の復号に必要。辞書を使っていない列では、null でよい。
+	 */
+	public static List<byte[]> decode(byte[] payload, int unit, Charset charset) {
+		ByteReader r = new ByteReader(payload, 0);
+		int head = r.readByte();
+		Kind kind = Kind.of(head & ~DICT_FLAG);
+		StandardDictionary dict = null;
+		if ((head & DICT_FLAG) != 0) {
+			if (kind == Kind.RAW || charset == null) {
+				throw new IllegalArgumentException("cannot read a column that uses a standard dictionary");
+			}
+			int id = r.readCount(0xFFFF);
+			int version = r.readCount(0xFFFF);
+			dict = StandardDictionaries.get(id, version);
+			if (dict == null) {
+				throw new IllegalArgumentException("unknown standard dictionary: " + id + " v" + version);
+			}
+		}
+
+		List<byte[]> result;
 		if (kind == Kind.RAW) {
 			int m = r.readCount(Math.min(MAX_RECORDS, r.remaining()));
 			result = new ArrayList<byte[]>(m);
@@ -394,14 +574,11 @@ public final class ColumnCodec {
 			}
 		}
 		else if (kind.huffman) {
-			result = readHuffman(r, unit, kind);
+			result = readHuffman(r, unit, kind, dict, charset);
 		}
 		else {
-			int n = r.readCount(Math.min(MAX_ENUM_VALUES, r.remaining()));
-			List<byte[]> table = new ArrayList<byte[]>(n);
-			for (int i = 0; i < n; i++) {
-				table.add(r.readZeroTerminated(unit));
-			}
+			List<byte[]> table = readTable(r, unit, dict, charset);
+			int n = table.size();
 			int m = r.readCount(MAX_RECORDS);
 			if (m > 0 && n == 0) {
 				throw new IllegalArgumentException("records without values");
