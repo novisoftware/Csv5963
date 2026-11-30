@@ -59,7 +59,7 @@ public final class CsvFormat {
 	/** 書式が乱れた項目の、元のバイト列 (key(レコード, 列) → raw)。 */
 	public final Map<Long, byte[]> rawExceptions;
 
-	CsvFormat(CsvEncoding encoding, char separator, int recordCount, byte[] mainTerminator,
+	public CsvFormat(CsvEncoding encoding, char separator, int recordCount, byte[] mainTerminator,
 			boolean lastRecordTerminated, Map<Integer, byte[]> terminatorExceptions, int mainColumnCount,
 			List<Integer> blankRecords, Map<Integer, Integer> columnCountExceptions, QuoteRule firstRecordRule,
 			QuoteRule[] columnRules, Set<Long> quoteExceptions, Map<Long, byte[]> rawExceptions) {

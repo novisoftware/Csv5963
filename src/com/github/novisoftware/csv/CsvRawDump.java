@@ -100,5 +100,7 @@ public class CsvRawDump {
 		System.out.println();
 		System.out.println("format:");
 		System.out.print(CsvFormatAnalyzer.analyze(doc).describe());
+		System.out.println("header row: " + (CsvHeaderDetector.hasHeader(doc) ? "yes" : "no")
+				+ " (score " + CsvHeaderDetector.score(doc) + ", threshold " + CsvHeaderDetector.THRESHOLD + ")");
 	}
 }
