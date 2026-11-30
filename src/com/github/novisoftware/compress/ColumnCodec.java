@@ -15,6 +15,7 @@ import java.util.Map;
  * ENUM     : N, ゼロ終端の文字列 × N, レコード数, 各レコードの値の番号を N 進数の桁として、バイナリにしたもの
  * ENUM_RLE : N, ゼロ終端の文字列 × N, レコード数, ラン長 (レコード数に達するまで), 各ランの値の番号を N 進数の桁として、バイナリにしたもの
  * ENUM_HUFFMAN : N, [N が 2 以上なら 最大符号長, 符号長ごとの記号の数], ゼロ終端の文字列 × N (符号長、出現順の順), レコード数, [正準ハフマン符号のビット列]
+ * ENUM_HUFFMAN_RLE : ENUM_HUFFMAN のレコード数の後にラン長のリストがあり、ハフマン符号のビット列はランごとの値 (レコードごとではない)
  * </pre>
  * ENUM_RLE はラン長をガンマ符号、ENUM_RLE_WYLE は Wyle 符号、ENUM_RLE_WYLE_PACKED は使われない符号語を詰めた Wyle 符号で、
  * ビット単位で書き、最後にバイト境界へ揃える。
@@ -25,18 +26,23 @@ public final class ColumnCodec {
 	}
 
 	public enum Kind {
-		RAW(0, null), ENUM(1, null),
-		ENUM_RLE(2, RunCode.GAMMA), ENUM_RLE_WYLE(3, RunCode.WYLE), ENUM_RLE_WYLE_PACKED(4, RunCode.WYLE_PACKED),
-		ENUM_HUFFMAN(5, null);
+		RAW(0, null, false), ENUM(1, null, false),
+		ENUM_RLE(2, RunCode.GAMMA, false), ENUM_RLE_WYLE(3, RunCode.WYLE, false), ENUM_RLE_WYLE_PACKED(4, RunCode.WYLE_PACKED, false),
+		ENUM_HUFFMAN(5, null, true), ENUM_HUFFMAN_RLE(6, RunCode.GAMMA, true),
+		ENUM_HUFFMAN_RLE_WYLE(7, RunCode.WYLE, true), ENUM_HUFFMAN_RLE_WYLE_PACKED(8, RunCode.WYLE_PACKED, true);
 
 		public final int id;
 
-		/** ENUM_RLE 系のときの、ラン長の符号。それ以外は null。 */
+		/** ENUM_RLE 系と ENUM_HUFFMAN_RLE 系のときの、ラン長の符号。それ以外は null。 */
 		final RunCode run;
 
-		Kind(int id, RunCode run) {
+		/** 値の種類をハフマン符号で書く。 */
+		final boolean huffman;
+
+		Kind(int id, RunCode run, boolean huffman) {
 			this.id = id;
 			this.run = run;
+			this.huffman = huffman;
 		}
 
 		static Kind of(int id) {
@@ -152,8 +158,8 @@ public final class ColumnCodec {
 			throw new IllegalArgumentException("this column cannot be written as an enumeration");
 		}
 
-		if (kind == Kind.ENUM_HUFFMAN) {
-			writeHuffman(w, table, values.size(), unit);
+		if (kind.huffman) {
+			writeHuffman(w, table, values.size(), unit, kind);
 			return w.toByteArray();
 		}
 
@@ -218,20 +224,62 @@ public final class ColumnCodec {
 		return encode(kind, values, unit);
 	}
 
-	/** 正準ハフマン符号で、値の種類をレコードごとに書く。種類が 1 つ以下なら、ビット列は無し。 */
-	private static void writeHuffman(ByteWriter w, EnumTable table, int m, int unit) {
+	/** 同じ記号が続く部分をランにして、{ラン長, ランの記号} を返す。 */
+	private static int[][] runsOf(int[] symbols) {
+		int[] lengths = new int[symbols.length];
+		int[] values = new int[symbols.length];
+		int runs = 0;
+		int i = 0;
+		while (i < symbols.length) {
+			int j = i + 1;
+			while (j < symbols.length && symbols[j] == symbols[i]) {
+				j++;
+			}
+			lengths[runs] = j - i;
+			values[runs++] = symbols[i];
+			i = j;
+		}
+		return new int[][] { Arrays.copyOf(lengths, runs), Arrays.copyOf(values, runs) };
+	}
+
+	private static void writeRuns(ByteWriter w, Kind kind, int[] runLengths) {
+		if (kind.run == null) {
+			return;
+		}
+		BitWriter bits = new BitWriter();
+		for (int length : runLengths) {
+			kind.run.write(bits, length);
+		}
+		w.writeBytes(bits.toByteArray());
+	}
+
+	/**
+	 * 正準ハフマン符号で、値の種類を書く。ランレングスの形式では、ラン長のリストと、ランごとの値のハフマン符号のリストを、それぞれ 1 つずつ持つ。
+	 * 種類が 1 つ以下なら、ハフマン符号のビット列は無し。
+	 */
+	private static void writeHuffman(ByteWriter w, EnumTable table, int m, int unit, Kind kind) {
 		int n = table.distinct.size();
 		w.writeVarint(n);
+
+		int[] symbols = table.digits;
+		int[] runLengths = null;
+		if (kind.run != null) {
+			int[][] runs = runsOf(symbols);
+			runLengths = runs[0];
+			symbols = runs[1];
+		}
+
 		if (n < 2) {
 			for (byte[] v : table.distinct) {
 				w.writeZeroTerminated(v, unit);
 			}
 			w.writeVarint(m);
+			writeRuns(w, kind, runLengths);
 			return;
 		}
 
 		long[] freq = new long[n];
-		for (int d : table.digits) {
+		for (int d : symbols) {
 			freq[d]++;
 		}
 		int[] lens = Huffman.lengths(freq);
@@ -253,16 +301,17 @@ public final class ColumnCodec {
 			w.writeZeroTerminated(table.distinct.get(symbol), unit);
 		}
 		w.writeVarint(m);
+		writeRuns(w, kind, runLengths);
 
 		long[] codes = Huffman.codes(lens, order);
 		BitWriter bits = new BitWriter();
-		for (int d : table.digits) {
+		for (int d : symbols) {
 			bits.writeBits(codes[d], lens[d]);
 		}
 		w.writeBytes(bits.toByteArray());
 	}
 
-	private static List<byte[]> readHuffman(ByteReader r, int unit) {
+	private static List<byte[]> readHuffman(ByteReader r, int unit, Kind kind) {
 		int n = r.readCount(Math.min(MAX_ENUM_VALUES, r.remaining()));
 		int[] counts = null;
 		int maxLen = 0;
@@ -287,23 +336,48 @@ public final class ColumnCodec {
 			throw new IllegalArgumentException("records without values");
 		}
 
-		List<byte[]> result = new ArrayList<byte[]>(m);
-		if (n < 2) {
-			for (int i = 0; i < m; i++) {
-				result.add(table.get(0));
+		int[] runLengths = null;
+		int count = m;	// 符号化された記号の数 (レコード数、ランレングスの形式ではラン数)
+		if (kind.run != null) {
+			BitReader runBits = new BitReader(r.data(), r.position());
+			List<Integer> lengths = new ArrayList<Integer>();
+			long sum = 0;
+			while (sum < m) {
+				long len = kind.run.read(runBits);
+				if (len > m - sum) {
+					throw new IllegalArgumentException("run length exceeds the record count");
+				}
+				lengths.add((int) len);
+				sum += len;
 			}
-			return result;
+			r.setPosition(runBits.alignedPosition());
+			runLengths = new int[lengths.size()];
+			for (int i = 0; i < runLengths.length; i++) {
+				runLengths[i] = lengths.get(i);
+			}
+			count = runLengths.length;
 		}
 
-		// 1 レコードあたり最低 1 ビット必要
-		if (m > 8L * r.remaining()) {
-			throw new IllegalArgumentException("record count exceeds the data");
+		int[] symbols = new int[count];
+		if (n >= 2) {
+			// 1 記号あたり最低 1 ビット必要
+			if (count > 8L * r.remaining()) {
+				throw new IllegalArgumentException("record count exceeds the data");
+			}
+			BitReader bits = new BitReader(r.data(), r.position());
+			for (int i = 0; i < count; i++) {
+				symbols[i] = Huffman.decode(bits, counts, maxLen);
+			}
+			r.setPosition(bits.alignedPosition());
 		}
-		BitReader bits = new BitReader(r.data(), r.position());
-		for (int i = 0; i < m; i++) {
-			result.add(table.get(Huffman.decode(bits, counts, maxLen)));
+
+		List<byte[]> result = new ArrayList<byte[]>(m);
+		for (int i = 0; i < count; i++) {
+			int repeat = runLengths == null ? 1 : runLengths[i];
+			for (int j = 0; j < repeat; j++) {
+				result.add(table.get(symbols[i]));
+			}
 		}
-		r.setPosition(bits.alignedPosition());
 		return result;
 	}
 
@@ -319,8 +393,8 @@ public final class ColumnCodec {
 				result.add(r.readLengthPrefixed());
 			}
 		}
-		else if (kind == Kind.ENUM_HUFFMAN) {
-			result = readHuffman(r, unit);
+		else if (kind.huffman) {
+			result = readHuffman(r, unit, kind);
 		}
 		else {
 			int n = r.readCount(Math.min(MAX_ENUM_VALUES, r.remaining()));

@@ -373,6 +373,18 @@ public class ColumnarTest {
 		return values;
 	}
 
+	private static List<byte[]> weightedRuns(Random random, List<byte[]> pool, double[] weights, int count, int meanRun) {
+		List<byte[]> values = new ArrayList<byte[]>();
+		while (values.size() < count) {
+			byte[] v = weighted(random, pool, weights, 1).get(0);
+			int run = 1 + random.nextInt(2 * meanRun);
+			for (int i = 0; i < run && values.size() < count; i++) {
+				values.add(v);
+			}
+		}
+		return values;
+	}
+
 	private static void testHuffman() {
 		check("huffman lengths", Arrays.equals(Huffman.lengths(new long[] { 4, 2, 1, 1 }), new int[] { 1, 2, 3, 3 }));
 
@@ -431,6 +443,29 @@ public class ColumnarTest {
 		int twoEnum = ColumnCodec.encode(Kind.ENUM, two, 1).length;
 		check("two values: huffman is about the same as enum (" + twoHuffman + " vs " + twoEnum + ")",
 				Math.abs(twoHuffman - twoEnum) <= 8);
+
+		// ハフマン + ランレングス: a a a b b c → ラン長 3, 2, 1 (011 010 1 -> 0x6A)、ランの値 a b c のハフマン符号 (c=0, a=10, b=11 -> 10110 -> 0xB0)
+		byte[] huffmanRle = ColumnCodec.encode(Kind.ENUM_HUFFMAN_RLE, list("a", "a", "a", "b", "b", "c"), 1);
+		check("huffman rle layout", Arrays.equals(huffmanRle, new byte[] { 6, 3, 2, 1, 2, 'c', 0, 'a', 0, 'b', 0, 6, 0x6A,
+				(byte) 0xB0 }));
+		roundTrip("huffman rle single value", Kind.ENUM_HUFFMAN_RLE, list("x", "x", "x"), 1);
+		check("huffman rle single value: run length only", ColumnCodec.encode(Kind.ENUM_HUFFMAN_RLE, list("x", "x", "x"), 1).length == 6);
+		roundTrip("huffman rle empty", Kind.ENUM_HUFFMAN_RLE, new ArrayList<byte[]>(), 1);
+
+		// 偏りとランの両方がある列: ENUM_HUFFMAN_RLE 系が、ENUM_RLE 系と ENUM_HUFFMAN のどちらよりも小さい
+		List<byte[]> skewedRuns = weightedRuns(random, pool, weights, m, 8);
+		int hr = ColumnCodec.encode(Kind.ENUM_HUFFMAN_RLE_WYLE_PACKED, skewedRuns, 1).length;
+		int rleOnly = ColumnCodec.encode(Kind.ENUM_RLE_WYLE_PACKED, skewedRuns, 1).length;
+		int huffmanOnly = ColumnCodec.encode(Kind.ENUM_HUFFMAN, skewedRuns, 1).length;
+		System.out.println("skewed 5 values with runs (mean 8, 100000 records): huffman+rle " + hr + ", rle " + rleOnly
+				+ ", huffman " + huffmanOnly + ", enum " + ColumnCodec.encode(Kind.ENUM, skewedRuns, 1).length + " bytes");
+		check("huffman+rle < rle (" + hr + " < " + rleOnly + ")", hr < rleOnly);
+		check("huffman+rle < huffman (" + hr + " < " + huffmanOnly + ")", hr < huffmanOnly);
+		for (Kind kind : new Kind[] { Kind.ENUM_HUFFMAN_RLE, Kind.ENUM_HUFFMAN_RLE_WYLE, Kind.ENUM_HUFFMAN_RLE_WYLE_PACKED }) {
+			roundTrip("huffman rle skewed", kind, skewedRuns, 1);
+		}
+		byte[] best = ColumnCodec.encodeBest(skewedRuns, 1);
+		check("best picks huffman+rle", best[0] >= Kind.ENUM_HUFFMAN_RLE.id && best.length == hr || best.length < hr);
 
 		// 重なっている符号長の表: N = 3, 最大符号長 1, 符号長 1 の記号 3 個
 		check("huffman bad table", throwsIllegalArgument(new Runnable() {
@@ -512,7 +547,7 @@ public class ColumnarTest {
 			byte[] junk = new byte[random.nextInt(30)];
 			random.nextBytes(junk);
 			if (junk.length > 0) {
-				junk[0] = (byte) random.nextInt(7);
+				junk[0] = (byte) random.nextInt(10);
 			}
 			try {
 				ColumnCodec.decode(junk, 1);
