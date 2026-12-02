@@ -294,7 +294,7 @@ flowchart LR
 | クラス | 役割 |
 |---|---|
 | `CsvFormatCodec` | 書式情報のバイナリ化。例外のない普通のファイルで 3 バイト |
-| `CsvCompressor` | `compress(バイト列, 文字コード)` と `decompress(バイト列)`。コマンド: `CsvCompressor c <in.csv> <out> [文字コード]`、`CsvCompressor d <in> <out.csv>` |
+| `CsvCompressor` | `compress(バイト列, 文字コード)` と `decompress(バイト列)`。コマンド: `CsvCompressor c <in.csv> <out> [文字コード]`、`CsvCompressor d <in> <out.csv>`。圧縮ファイルの拡張子は `.csv5963z`(他の形式と重ならないための固有の名前。`<out>` に付いていなければ、圧縮のときに付ける) |
 
 サイズを小さくするためにしたこと:
 

@@ -251,7 +251,7 @@ public class CompressorTest {
 	private static void testFiles() throws Exception {
 		File dir = Files.createTempDirectory("csvz").toFile();
 		File in = new File(dir, "in.csv");
-		File packed = new File(dir, "out.csvz");
+		File packed = new File(dir, "out" + CsvCompressor.EXTENSION);
 		File back = new File(dir, "back.csv");
 
 		byte[] csv = "\"都道府県\",\"人口\"\r\n\"東京都\",\"14000000\"\r\n\"大阪府\",\"8800000\"\r\n".getBytes(Charset.forName("MS932"));
@@ -260,6 +260,14 @@ public class CompressorTest {
 		check("cli compress", CsvCompressor.run(new String[] { "c", in.getPath(), packed.getPath() }) == 0);
 		check("cli decompress", CsvCompressor.run(new String[] { "d", packed.getPath(), back.getPath() }) == 0);
 		check("cli round trip", Arrays.equals(Files.readAllBytes(back.toPath()), csv));
+		File bare = new File(dir, "bare");
+		File appended = new File(dir, "bare" + CsvCompressor.EXTENSION);
+		check("cli appends the extension", CsvCompressor.run(new String[] { "c", in.getPath(), bare.getPath() }) == 0
+				&& appended.exists() && !bare.exists());
+		check("output path", CsvCompressor.outputPath("a.csv").equals("a.csv" + CsvCompressor.EXTENSION)
+				&& CsvCompressor.outputPath("a" + CsvCompressor.EXTENSION).equals("a" + CsvCompressor.EXTENSION)
+				&& CsvCompressor.outputPath("A.CSV5963Z").equals("A.CSV5963Z"));
+		appended.delete();
 		check("cli guess ms932", "MS932".equals(CsvCompressor.guessEncoding(csv)));
 		check("cli guess utf-8", "UTF-8".equals(CsvCompressor.guessEncoding(b("東京"))));
 		check("cli usage", CsvCompressor.run(new String[] { "x" }) == 1);

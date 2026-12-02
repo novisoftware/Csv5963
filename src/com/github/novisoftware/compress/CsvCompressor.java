@@ -32,6 +32,14 @@ public final class CsvCompressor {
 	private static final byte[] MAGIC = { 'C', 'Z' };
 	private static final byte[] STORED = { 'C', 'S' };
 
+	/** 圧縮ファイルの拡張子 (他のソフトウェアの形式と重ならないように、固有の名前にしている)。 */
+	public static final String EXTENSION = ".csv5963z";
+
+	/** 圧縮ファイルのパス。拡張子がなければ、付ける。 */
+	static String outputPath(String path) {
+		return path.toLowerCase().endsWith(EXTENSION) ? path : path + EXTENSION;
+	}
+
 	/** 先頭の並びから文字コードを推定する。外れても、圧縮・展開は可逆 (区切り文字の判定だけに影響する)。 */
 	public static String guessEncoding(byte[] data) {
 		if (data.length >= 2 && ((data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xFE
@@ -88,7 +96,7 @@ public final class CsvCompressor {
 
 	static int run(String[] args) {
 		if (args.length < 3 || !(args[0].equals("c") || args[0].equals("d"))) {
-			System.err.println("usage: CsvCompressor c <in.csv> <out> [encode]   (compress)");
+			System.err.println("usage: CsvCompressor c <in.csv> <out> [encode]   (compress. <out> に拡張子 " + EXTENSION + " を付ける)");
 			System.err.println("       CsvCompressor d <in> <out.csv>             (decompress)");
 			return 1;
 		}
@@ -97,8 +105,9 @@ public final class CsvCompressor {
 			byte[] out = args[0].equals("c")
 					? compress(in, args.length >= 4 ? args[3] : guessEncoding(in))
 					: decompress(in);
-			Files.write(Paths.get(args[2]), out);
-			System.out.println(in.length + " -> " + out.length + " bytes");
+			String outPath = args[0].equals("c") ? outputPath(args[2]) : args[2];
+			Files.write(Paths.get(outPath), out);
+			System.out.println(in.length + " -> " + out.length + " bytes (" + outPath + ")");
 			return 0;
 		} catch (IOException | IllegalArgumentException | IllegalStateException e) {
 			System.err.println("error: " + e);
