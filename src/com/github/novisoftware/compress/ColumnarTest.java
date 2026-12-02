@@ -507,13 +507,13 @@ public class ColumnarTest {
 					+ ColumnCodec.encode(Kind.ENUM_RLE_WYLE_PACKED, column, 1).length);
 		}
 
-		// ほとんど異なる値: RAW が選ばれる
+		// ほとんど異なる値: RAW が選ばれる (文字列の部分は Deflate で圧縮されることがある)
 		List<byte[]> unique = new ArrayList<byte[]>();
 		for (int i = 0; i < 500; i++) {
 			unique.add(b("unique-value-" + i));
 		}
 		byte[] u = ColumnCodec.encodeBest(unique, 1);
-		check("unique values: raw", u[0] == Kind.RAW.id);
+		check("unique values: raw", (u[0] & ~ColumnCodec.DEFLATE_FLAG) == Kind.RAW.id);
 	}
 
 	private static void testCorrupt() {

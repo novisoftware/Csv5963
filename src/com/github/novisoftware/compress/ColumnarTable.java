@@ -17,7 +17,7 @@ import com.github.novisoftware.compress.StandardDictionaries.Match;
  * 形 (レコードごとの列数を、(列数, 連続するレコード数) の組で): 組の数, [列数, 個数] × 組の数
  * 別枠の 1 行目: [長さ, バイト列] × (1 行目の列数)
  * 列数 (別枠にした行を除く、レコードの最大の列数)
- * 列ごと: 長さ, ColumnCodec の符号化結果 (または、ColumnLink: 前の列から導ける列への参照)
+ * 列ごと: 長さ, ColumnCodec の符号化結果 (または、ColumnLink: 前の列から導ける列への参照、前の列の値から決まる列)
  * </pre>
  */
 public final class ColumnarTable {
@@ -102,6 +102,14 @@ public final class ColumnarTable {
 			}
 		}
 
+		List<ColumnLink.Ids> ids = null;
+		if (share) {
+			ids = new ArrayList<ColumnLink.Ids>();
+			for (List<byte[]> values : columns) {
+				ids.add(new ColumnLink.Ids(values));
+			}
+		}
+
 		for (int c = 0; c < maxColumns; c++) {
 			List<byte[]> values = columns.get(c);
 			byte[] payload = share ? ColumnLink.tryEncode(c, columns, matches) : null;
@@ -109,6 +117,10 @@ public final class ColumnarTable {
 				payload = forced == null
 						? ColumnCodec.encodeBest(values, unit, charset)
 						: ColumnCodec.encodeOrRaw(forced, values, unit);
+				byte[] function = share ? ColumnLink.tryEncodeFunction(c, columns, ids, unit, charset, payload.length) : null;
+				if (function != null) {
+					payload = function;
+				}
 			}
 			w.writeLengthPrefixed(payload);
 		}
@@ -174,7 +186,7 @@ public final class ColumnarTable {
 		for (int c = 0; c < maxColumns; c++) {
 			byte[] payload = r.readLengthPrefixed();
 			List<byte[]> values = ColumnLink.isLink(payload)
-					? ColumnLink.decode(payload, c, decoded, charset)
+					? ColumnLink.decode(payload, c, decoded, unit, charset)
 					: ColumnCodec.decode(payload, unit, charset);
 			decoded.add(values);
 			int next = 0;

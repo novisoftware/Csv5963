@@ -3,7 +3,9 @@ package com.github.novisoftware.compress;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import com.github.novisoftware.compress.StandardDictionaries.Match;
 
@@ -12,6 +14,7 @@ import com.github.novisoftware.compress.StandardDictionaries.Match;
  * <pre>
  * 形式の番号 9, 前の列の番号, 0 (同じ内容の列)
  * 形式の番号 9, 前の列の番号, 元の辞書の ID, 版, 対応先の辞書の ID, 版 (同じ family の辞書で、項目の番号が対応する列)
+ * 形式の番号 10, 前の列の番号, ColumnCodec の符号化結果 (関数従属: 前の列の値の種類を出現順に並べたときの、対応する値のリスト)
  * </pre>
  */
 final class ColumnLink {
@@ -20,8 +23,103 @@ final class ColumnLink {
 
 	static final int ID = 9;
 
+	/** 前の列の値から、この列の値が決まる (関数従属)。 */
+	static final int FUNCTION_ID = 10;
+
 	static boolean isLink(byte[] payload) {
-		return payload.length > 0 && (payload[0] & 0xFF) == ID;
+		return payload.length > 0 && ((payload[0] & 0xFF) == ID || (payload[0] & 0xFF) == FUNCTION_ID);
+	}
+
+	/** 列の値の種類を、出現順に 0, 1, ... と数えたときの、レコードごとの番号。 */
+	static final class Ids {
+		final int[] id;
+		final int distinct;
+
+		Ids(List<byte[]> values) {
+			id = new int[values.size()];
+			Map<ByteKey, Integer> seen = new HashMap<ByteKey, Integer>();
+			for (int i = 0; i < id.length; i++) {
+				ByteKey key = new ByteKey(values.get(i));
+				Integer d = seen.get(key);
+				if (d == null) {
+					d = seen.size();
+					seen.put(key, d);
+				}
+				id[i] = d;
+			}
+			distinct = seen.size();
+		}
+	}
+
+	/**
+	 * 前の列の値から決まる列を、関数従属のリンクにする。導ける前の列がない場合や、リンクが limit バイト以上になる場合は null。
+	 *
+	 * @param limit 比べる相手 (この列を単独で符号化した結果) のバイト数
+	 */
+	static byte[] tryEncodeFunction(int column, List<List<byte[]>> columns, List<Ids> ids, int unit, Charset charset, int limit) {
+		List<byte[]> values = columns.get(column);
+		Ids target = ids.get(column);
+		byte[] best = null;
+		for (int k = 0; k < column; k++) {
+			Ids src = ids.get(k);
+			if (src.id.length != values.size() || src.distinct >= values.size()) {
+				continue;
+			}
+			int[] first = new int[src.distinct];
+			Arrays.fill(first, -1);
+			boolean ok = true;
+			for (int i = 0; i < values.size() && ok; i++) {
+				int s = src.id[i];
+				if (first[s] < 0) {
+					first[s] = i;
+				}
+				else {
+					ok = target.id[first[s]] == target.id[i];
+				}
+			}
+			if (!ok) {
+				continue;
+			}
+			List<byte[]> mapping = new ArrayList<byte[]>(first.length);
+			for (int row : first) {
+				mapping.add(values.get(row));
+			}
+			ByteWriter w = new ByteWriter();
+			w.writeByte(FUNCTION_ID);
+			w.writeVarint(k);
+			w.writeBytes(ColumnCodec.encodeBest(mapping, unit, charset));
+			byte[] candidate = w.toByteArray();
+			if (candidate.length < limit && (best == null || candidate.length < best.length)) {
+				best = candidate;
+			}
+		}
+		return best;
+	}
+
+	private static List<byte[]> decodeFunction(ByteReader r, int column, List<List<byte[]>> earlier, int unit, Charset charset) {
+		int ref = r.readCount(0xFFFFF);
+		if (ref >= column || ref >= earlier.size()) {
+			throw new IllegalArgumentException("bad column link");
+		}
+		List<byte[]> mapping = ColumnCodec.decode(r.readBytes(r.remaining()), unit, charset);
+		Map<ByteKey, Integer> seen = new HashMap<ByteKey, Integer>();
+		List<byte[]> result = new ArrayList<byte[]>(earlier.get(ref).size());
+		for (byte[] value : earlier.get(ref)) {
+			ByteKey key = new ByteKey(value);
+			Integer d = seen.get(key);
+			if (d == null) {
+				d = seen.size();
+				if (d >= mapping.size()) {
+					throw new IllegalArgumentException("too few values in a function link");
+				}
+				seen.put(key, d);
+			}
+			result.add(mapping.get(d));
+		}
+		if (seen.size() != mapping.size()) {
+			throw new IllegalArgumentException("too many values in a function link");
+		}
+		return result;
 	}
 
 	static boolean sameValues(List<byte[]> a, List<byte[]> b) {
@@ -78,9 +176,13 @@ final class ColumnLink {
 		return null;
 	}
 
-	static List<byte[]> decode(byte[] payload, int column, List<List<byte[]>> earlier, Charset charset) {
+	static List<byte[]> decode(byte[] payload, int column, List<List<byte[]>> earlier, int unit, Charset charset) {
 		ByteReader r = new ByteReader(payload, 0);
-		if (r.readByte() != ID) {
+		int id = r.readByte();
+		if (id == FUNCTION_ID) {
+			return decodeFunction(r, column, earlier, unit, charset);
+		}
+		if (id != ID) {
 			throw new IllegalArgumentException("not a column link");
 		}
 		int ref = r.readCount(0xFFFFF);

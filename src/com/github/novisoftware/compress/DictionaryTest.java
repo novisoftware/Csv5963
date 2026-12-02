@@ -389,7 +389,7 @@ public class DictionaryTest {
 		same.add(new ArrayList<byte[]>(a));
 		byte[] identical = ColumnLink.tryEncode(1, same, null);
 		check("identical column link", identical != null && Arrays.equals(identical, new byte[] { 9, 0, 0 }));
-		check("identical column link decodes", same(a, ColumnLink.decode(identical, 1, same.subList(0, 1), null)));
+		check("identical column link decodes", same(a, ColumnLink.decode(identical, 1, same.subList(0, 1), 1, null)));
 
 		// 辞書の対応 (コードと名前)
 		List<List<byte[]>> columns = alignedColumns(random, UTF8, 80, 1, 3, 2, 6);
@@ -398,14 +398,14 @@ public class DictionaryTest {
 		for (int c = 1; c < columns.size(); c++) {
 			byte[] link = ColumnLink.tryEncode(c, columns, matches);
 			linked &= link != null && link[0] == 9 && link[1] == 0 && link.length == 6;
-			linked &= link != null && same(columns.get(c), ColumnLink.decode(link, c, columns.subList(0, c), UTF8));
+			linked &= link != null && same(columns.get(c), ColumnLink.decode(link, c, columns.subList(0, c), 1, UTF8));
 		}
 		check("dictionary column links", linked);
 
 		// 全部の項目が現れなくても、対応する列に導ける
 		List<List<byte[]>> small = alignedColumns(random, MS932, 5, 1, 3);
 		byte[] smallLink = ColumnLink.tryEncode(1, small, matchesOf(small, MS932));
-		check("link for a few values (MS932)", smallLink != null && same(small.get(1), ColumnLink.decode(smallLink, 1, small.subList(0, 1), MS932)));
+		check("link for a few values (MS932)", smallLink != null && same(small.get(1), ColumnLink.decode(smallLink, 1, small.subList(0, 1), 1, MS932)));
 
 		// 対応していない列 (順序が違う) には、リンクしない
 		List<List<byte[]>> shuffled = alignedColumns(random, UTF8, 80, 1, 3);
@@ -421,17 +421,17 @@ public class DictionaryTest {
 		// 不正なリンク
 		check("link to a later column fails", throwsIllegalArgument(new Runnable() {
 			public void run() {
-				ColumnLink.decode(new byte[] { 9, 1, 0 }, 1, same.subList(0, 1), null);
+				ColumnLink.decode(new byte[] { 9, 1, 0 }, 1, same.subList(0, 1), 1, null);
 			}
 		}));
 		check("dictionary link without charset fails", throwsIllegalArgument(new Runnable() {
 			public void run() {
-				ColumnLink.decode(new byte[] { 9, 0, 1, 1, 3, 1 }, 1, columns.subList(0, 1), null);
+				ColumnLink.decode(new byte[] { 9, 0, 1, 1, 3, 1 }, 1, columns.subList(0, 1), 1, null);
 			}
 		}));
 		check("link between different families fails", throwsIllegalArgument(new Runnable() {
 			public void run() {
-				ColumnLink.decode(new byte[] { 9, 0, 1, 1, 10, 1 }, 1, columns.subList(0, 1), UTF8);
+				ColumnLink.decode(new byte[] { 9, 0, 1, 1, 10, 1 }, 1, columns.subList(0, 1), 1, UTF8);
 			}
 		}));
 
@@ -473,6 +473,225 @@ public class DictionaryTest {
 		}
 	}
 
+	/** 前の列の値から決まる列 (関数従属) のテスト。 */
+	private static void testFunctionLinks() {
+		Random random = new Random(71);
+		int rows = 700;
+		List<byte[]> codes = new ArrayList<byte[]>();
+		List<byte[]> names = new ArrayList<byte[]>();
+		List<byte[]> others = new ArrayList<byte[]>();
+		for (int i = 0; i < rows; i++) {
+			int code = random.nextInt(200);
+			codes.add(String.format("%04d", code).getBytes(UTF8));
+			names.add(("路線" + code + "号 " + (code * 7919 % 1000) + "番").getBytes(UTF8));
+			others.add(("路線" + random.nextInt(200) + "号 " + random.nextInt(1000) + "番").getBytes(UTF8));
+		}
+		List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
+		columns.add(codes);
+		columns.add(names);
+		columns.add(others);
+		List<ColumnLink.Ids> ids = new ArrayList<ColumnLink.Ids>();
+		for (List<byte[]> column : columns) {
+			ids.add(new ColumnLink.Ids(column));
+		}
+
+		int own = ColumnCodec.encodeBest(names, 1).length;
+		byte[] link = ColumnLink.tryEncodeFunction(1, columns, ids, 1, null, own);
+		check("function link is found", link != null && link[0] == ColumnLink.FUNCTION_ID && link[1] == 0);
+		if (link != null) {
+			System.out.println("function link: " + own + " bytes -> " + link.length + " bytes (700 records, 200 values)");
+			check("function link is smaller", link.length < own);
+			check("function link decodes", same(names, ColumnLink.decode(link, 1, columns.subList(0, 1), 1, null)));
+		}
+		check("no function link for an independent column", ColumnLink.tryEncodeFunction(2, columns, ids, 1, null, Integer.MAX_VALUE) == null);
+		check("no function link when it is not smaller", ColumnLink.tryEncodeFunction(1, columns, ids, 1, null, 3) == null);
+
+		// 表全体: 1 つの列から、2 つの列が決まる
+		List<List<byte[]>> bodies = new ArrayList<List<byte[]>>();
+		for (int i = 0; i < rows; i++) {
+			List<byte[]> record = new ArrayList<byte[]>();
+			record.add(codes.get(i));
+			record.add(others.get(i));
+			record.add(names.get(i));
+			bodies.add(record);
+		}
+		byte[] shared = ColumnarTable.encode(bodies, 1, false, null, UTF8);
+		check("table with a function link round trips", sameTable(bodies, ColumnarTable.decode(shared, UTF8)));
+		byte[] plain = ColumnarTable.encode(bodies, 1, false, ColumnCodec.Kind.ENUM);
+		System.out.println("table with a function link: " + shared.length + " bytes (all ENUM: " + plain.length + " bytes)");
+
+		// 不正なリンク
+		byte[] mapping = ColumnCodec.encodeBest(names.subList(0, 3), 1);
+		final byte[] tooFew = concat(new byte[] { 10, 0 }, mapping);
+		check("function link with too few values fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(tooFew, 1, columns.subList(0, 1), 1, null);
+			}
+		}));
+		check("function link to a later column fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(concat(new byte[] { 10, 1 }, mapping), 1, columns.subList(0, 1), 1, null);
+			}
+		}));
+		check("function link with too many values fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				List<byte[]> few = new ArrayList<byte[]>();
+				few.add(codes.get(0));
+				few.add(codes.get(0));
+				ColumnLink.decode(concat(new byte[] { 10, 0 }, ColumnCodec.encodeBest(names, 1)), 1, Arrays.asList(few), 1, null);
+			}
+		}));
+
+		boolean noOther = true;
+		for (int i = 0; i < 5000; i++) {
+			byte[] junk = new byte[1 + random.nextInt(30)];
+			random.nextBytes(junk);
+			junk[0] = 10;
+			if (junk.length > 1) {
+				junk[1] = 0;
+			}
+			try {
+				ColumnLink.decode(junk, 1, columns.subList(0, 1), 1, UTF8);
+			} catch (IllegalArgumentException e) {
+				// 期待どおり
+			} catch (RuntimeException e) {
+				noOther = false;
+				System.out.println("unexpected: " + e);
+			}
+		}
+		check("junk function links", noOther);
+	}
+
+	private static byte[] concat(byte[] a, byte[] b) {
+		byte[] c = Arrays.copyOf(a, a.length + b.length);
+		System.arraycopy(b, 0, c, a.length, b.length);
+		return c;
+	}
+
+	/** 文字列の部分の Deflate 圧縮のテスト。 */
+	private static void testDeflate() {
+		Random random = new Random(81);
+		String[] words = { "営業所", "車庫前", "ターミナル", "病院", "大学", "高等学校", "市民会館", "公園" };
+		List<byte[]> text = new ArrayList<byte[]>();	// 値の種類が多く、部分文字列が繰り返される
+		for (int i = 0; i < 400; i++) {
+			text.add((words[random.nextInt(words.length)] + words[random.nextInt(words.length)] + random.nextInt(100) + "番").getBytes(UTF8));
+		}
+		List<byte[]> repeated = new ArrayList<byte[]>();
+		for (int i = 0; i < 1500; i++) {
+			repeated.add(text.get(random.nextInt(text.size())));
+		}
+
+		boolean ok = true;
+		for (Kind kind : Kind.values()) {
+			for (List<byte[]> values : Arrays.asList(text, repeated, new ArrayList<byte[]>(), text.subList(0, 1))) {
+				try {
+					byte[] payload = ColumnCodec.encode(kind, values, 1, null, null, true);
+					ok &= (payload[0] & ColumnCodec.DEFLATE_FLAG) != 0;
+					ok &= same(values, ColumnCodec.decode(payload, 1, null));
+				} catch (RuntimeException e) {
+					ok = false;
+					System.out.println("deflate " + kind + ": " + e);
+				}
+			}
+		}
+		check("deflated strings round trip for every kind", ok);
+
+		ok = true;
+		for (Charset charset : new Charset[] { UTF8, MS932, UTF16LE, UTF16BE }) {
+			List<byte[]> some = new ArrayList<byte[]>();
+			for (byte[] v : text) {
+				some.add(new String(v, UTF8).getBytes(charset));
+			}
+			List<byte[]> mixed = new ArrayList<byte[]>(pick(random, dict(1), charset, 100));
+			mixed.addAll(some.subList(0, 50));
+			for (Kind kind : Kind.values()) {
+				try {
+					ok &= same(some, ColumnCodec.decode(ColumnCodec.encode(kind, some, unit(charset), null, null, true), unit(charset), null));
+					if (kind != Kind.RAW) {
+						byte[] payload = ColumnCodec.encode(kind, mixed, unit(charset), dict(1), charset, true);
+						ok &= (payload[0] & 0xC0) == 0xC0;
+						ok &= same(mixed, ColumnCodec.decode(payload, unit(charset), charset));
+					}
+				} catch (RuntimeException e) {
+					ok = false;
+					System.out.println("deflate " + charset + " " + kind + ": " + e);
+				}
+			}
+		}
+		check("deflated strings in every charset, with a dictionary", ok);
+
+		int plain = ColumnCodec.encode(Kind.ENUM, repeated, 1).length;
+		int deflated = ColumnCodec.encode(Kind.ENUM, repeated, 1, null, null, true).length;
+		System.out.println("400 strings of 9-30 bytes, 1500 records: ENUM " + plain + " bytes, with Deflate " + deflated + " bytes");
+		check("deflate makes the value table smaller", deflated < plain);
+		byte[] best = ColumnCodec.encodeBest(repeated, 1);
+		check("best picks deflate", (best[0] & ColumnCodec.DEFLATE_FLAG) != 0 && best.length <= deflated);
+		check("best decodes", same(repeated, ColumnCodec.decode(best, 1)));
+
+		List<byte[]> free = new ArrayList<byte[]>();
+		for (int i = 0; i < 300; i++) {
+			free.add((words[random.nextInt(words.length)] + " " + words[random.nextInt(words.length)] + " " + i).getBytes(UTF8));
+		}
+		int raw = ColumnCodec.encode(Kind.RAW, free, 1).length;
+		int rawDeflated = ColumnCodec.encode(Kind.RAW, free, 1, null, null, true).length;
+		System.out.println("300 free strings: RAW " + raw + " bytes, with Deflate " + rawDeflated + " bytes");
+		check("deflate makes RAW smaller", rawDeflated < raw);
+
+		// 小さい列や、圧縮できない列では、圧縮しない
+		List<byte[]> tiny = new ArrayList<byte[]>();
+		tiny.add("a".getBytes(UTF8));
+		tiny.add("b".getBytes(UTF8));
+		check("tiny column has no deflate", (ColumnCodec.encodeBest(tiny, 1)[0] & ColumnCodec.DEFLATE_FLAG) == 0);
+
+		// 壊れたデータ
+		final byte[] column = ColumnCodec.encode(Kind.ENUM_HUFFMAN, repeated, 1, null, null, true);
+		boolean truncated = true;
+		for (int len = 0; len < column.length; len += Math.max(1, column.length / 400)) {
+			final byte[] prefix = Arrays.copyOf(column, len);
+			truncated &= throwsIllegalArgument(new Runnable() {
+				public void run() {
+					ColumnCodec.decode(prefix, 1);
+				}
+			});
+		}
+		check("truncated deflated column", truncated);
+
+		boolean noOther = true;
+		for (int i = 0; i < 20000; i++) {
+			byte[] junk = column.clone();
+			int flips = 1 + random.nextInt(3);
+			for (int f = 0; f < flips; f++) {
+				junk[random.nextInt(Math.min(junk.length, 60))] ^= 1 << random.nextInt(8);
+			}
+			if (random.nextInt(4) == 0) {
+				junk = Arrays.copyOf(junk, random.nextInt(junk.length));
+			}
+			try {
+				ColumnCodec.decode(junk, 1);
+			} catch (IllegalArgumentException e) {
+				// 期待どおり
+			} catch (RuntimeException e) {
+				noOther = false;
+				System.out.println("unexpected: " + e);
+			}
+		}
+		check("damaged deflated columns", noOther);
+		check("wrong inflated length fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				byte[] compressed = Deflate.compress("abcabcabc".getBytes(UTF8));
+				Deflate.inflate(compressed, 8);
+			}
+		}));
+		check("too long inflated length fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				byte[] compressed = Deflate.compress("abcabcabc".getBytes(UTF8));
+				Deflate.inflate(compressed, 10);
+			}
+		}));
+		check("inflate round trip", Arrays.equals("abcabcabc".getBytes(UTF8), Deflate.inflate(Deflate.compress("abcabcabc".getBytes(UTF8)), 9))
+				&& Deflate.inflate(Deflate.compress(new byte[0]), 0).length == 0);
+	}
+
 	private static void testRandomTables() {
 		Random random = new Random(51);
 		Charset[] charsets = { UTF8, MS932, UTF16LE, UTF16BE };
@@ -488,7 +707,7 @@ public class DictionaryTest {
 			List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
 			List<List<byte[]>> shared = alignedColumns(random, charset, rows, ids);
 			for (int c = 0; c < columnCount; c++) {
-				switch (random.nextInt(4)) {
+				switch (random.nextInt(5)) {
 				case 0:
 					columns.add(shared.get(random.nextInt(shared.size())));
 					break;
@@ -497,6 +716,16 @@ public class DictionaryTest {
 					break;
 				case 2:
 					columns.add(c > 0 ? new ArrayList<byte[]>(columns.get(random.nextInt(c))) : pick(random, dict(ids[0]), charset, rows));
+					break;
+				case 3:
+					// どこかの前の列の値から決まる列 (値の先頭 1 文字を使う。種類は減る)
+					List<byte[]> derived = new ArrayList<byte[]>();
+					List<byte[]> from = c > 0 ? columns.get(random.nextInt(c)) : shared.get(0);
+					for (byte[] v : from) {
+						byte[] d = v.length == 0 ? v : Arrays.copyOf(v, Math.min(v.length, unit));
+						derived.add(d);
+					}
+					columns.add(derived);
 					break;
 				default:
 					List<byte[]> text = new ArrayList<byte[]>();
@@ -574,6 +803,8 @@ public class DictionaryTest {
 		testDictionaries();
 		testColumns();
 		testLinks();
+		testFunctionLinks();
+		testDeflate();
 		testRandomTables();
 		testCompressor();
 

@@ -27,7 +27,11 @@ public final class NaryCodec {
 		return (limit(n, count).subtract(BigInteger.ONE).bitLength() + 7) / 8;
 	}
 
-	/** 1 つのかたまり (チャンク) にまとめる桁数 k。N^k が 62 ビットに収まるようにする。 */
+	/**
+	 * 1 つのかたまり (チャンク) にまとめる桁数 k。k 桁を 1 つの long にまとめ、かたまりどうしを BigInteger で結合する。
+	 * 1 桁を表すビット数を bits として k = 62 / bits とするので、N^k < 2^62 になる。
+	 * 63 にしないのは、N が 2 のべき乗のとき N^k が 2^63 になり、long からあふれるため。
+	 */
 	private static int chunkDigits(int n) {
 		int bits = 32 - Integer.numberOfLeadingZeros(n - 1);
 		return Math.max(1, 62 / bits);
