@@ -12,7 +12,8 @@ import java.util.Map;
 /**
  * 1 列分の値 (レコード順のバイト列) の符号化・復号。
  *
- * 先頭の 1 バイトが形式の番号 (最上位ビットは、値の表を標準辞書で持つ印。0x40 は、文字列の部分を Deflate で圧縮した印)。
+ * 先頭の 1 バイトが形式の番号 (最上位ビットは、値の表を標準辞書で持つ印。0x40 は、文字列の部分を Deflate で圧縮した印。
+ * 0x20 は、値の表を、前の列の異なる値 (出現順) の並びの番号で持つ印で、辞書の ID・版の代わりに、前の列の番号を書く)。
  * <pre>
  * RAW      : レコード数, [長さ, バイト列] × レコード数
  * ENUM     : N, ゼロ終端の文字列 × N, レコード数, 各レコードの値の番号を N 進数の桁として、バイナリにしたもの
@@ -76,6 +77,9 @@ public final class ColumnCodec {
 	/** 形式の番号のバイトのうち、値の表を標準辞書で持つ印。 */
 	static final int DICT_FLAG = 0x80;
 
+	/** 形式の番号のバイトのうち、値の表を前の列の値の並びで持つ印。 */
+	static final int REF_FLAG = 0x20;
+
 	/** 値の種類 (記号) と、各レコードの記号の番号。 */
 	private static final class EnumTable {
 		final List<byte[]> distinct = new ArrayList<byte[]>();
@@ -89,7 +93,7 @@ public final class ColumnCodec {
 	/**
 	 * 値の種類の表を作る。標準辞書を使う場合は、辞書にある値を辞書の並びで先に置き、続けて、辞書にない値を出現順に置く。
 	 */
-	private static EnumTable buildTable(List<byte[]> values, StandardDictionary dict, Charset charset) {
+	private static EnumTable buildTable(List<byte[]> values, ValueSource source) {
 		List<byte[]> first = new ArrayList<byte[]>();
 		int[] firstDigits = new int[values.size()];
 		Map<ByteKey, Integer> seen = new HashMap<ByteKey, Integer>();
@@ -110,7 +114,7 @@ public final class ColumnCodec {
 		List<Integer> order = new ArrayList<Integer>();
 		List<Integer> extras = new ArrayList<Integer>();
 		for (int i = 0; i < n; i++) {
-			ordinal[i] = dict == null ? -1 : dict.ordinalOf(first.get(i), charset);
+			ordinal[i] = source == null ? -1 : source.ordinalOf(first.get(i));
 			(ordinal[i] >= 0 ? order : extras).add(i);
 		}
 		Collections.sort(order, new Comparator<Integer>() {
@@ -171,7 +175,7 @@ public final class ColumnCodec {
 
 	/** 列挙 (ENUM / ENUM_RLE / ENUM_HUFFMAN) の形式で書けるか。 */
 	public static boolean canEnumerate(List<byte[]> values, int unit) {
-		return eligible(buildTable(values, null, null), unit);
+		return eligible(buildTable(values, null), unit);
 	}
 
 	public static byte[] encode(Kind kind, List<byte[]> values, int unit) {
@@ -186,18 +190,23 @@ public final class ColumnCodec {
 		return encode(kind, values, unit, dict, charset, false);
 	}
 
-	/**
-	 * deflate が true なら、文字列 (値の表の文字列と、RAW の値) を、本体とは別に Deflate で圧縮して、辞書の ID・版の直後に置く。
-	 */
 	public static byte[] encode(Kind kind, List<byte[]> values, int unit, StandardDictionary dict, Charset charset,
 			boolean deflate) {
+		return encode(kind, values, unit, dict == null ? null : ValueSource.ofStandard(dict, charset), deflate);
+	}
+
+	/**
+	 * source (標準辞書、または前の列の値) の並びの番号で値の表を持つ形で符号化する。null なら、値の表を列に持つ。
+	 * deflate が true なら、文字列 (値の表の文字列と、RAW の値) を、本体とは別に Deflate で圧縮して、辞書の ID・版 (前の列の番号) の直後に置く。
+	 */
+	static byte[] encode(Kind kind, List<byte[]> values, int unit, ValueSource source, boolean deflate) {
 		ByteWriter w = new ByteWriter();
-		w.writeByte(kind.id | (dict != null ? DICT_FLAG : 0) | (deflate ? DEFLATE_FLAG : 0));
+		w.writeByte(kind.id | (source != null ? source.flag() : 0) | (deflate ? DEFLATE_FLAG : 0));
 		ByteWriter body = new ByteWriter();
 		ByteWriter strings = deflate ? new ByteWriter() : body;
 
 		if (kind == Kind.RAW) {
-			if (dict != null) {
+			if (source != null) {
 				throw new IllegalArgumentException("RAW has no value table");
 			}
 			body.writeVarint(values.size());
@@ -207,21 +216,20 @@ public final class ColumnCodec {
 			return finish(w, body, strings, deflate);
 		}
 
-		EnumTable table = buildTable(values, dict, charset);
+		EnumTable table = buildTable(values, source);
 		if (!eligible(table, unit)) {
 			throw new IllegalArgumentException("this column cannot be written as an enumeration");
 		}
-		if (dict != null) {
-			w.writeVarint(dict.id);
-			w.writeVarint(dict.version);
+		if (source != null) {
+			source.writeHeader(w);
 		}
 
 		if (kind.huffman) {
-			writeHuffman(body, strings, table, values.size(), unit, kind, dict);
+			writeHuffman(body, strings, table, values.size(), unit, kind, source);
 			return finish(w, body, strings, deflate);
 		}
 
-		writeTable(body, strings, table, unit, dict);
+		writeTable(body, strings, table, unit, source);
 		body.writeVarint(values.size());
 
 		int n = table.distinct.size();
@@ -249,9 +257,9 @@ public final class ColumnCodec {
 	}
 
 	/** 値の表を書く (ENUM 系)。文字列は strings に、それ以外は w に書く。 */
-	private static void writeTable(ByteWriter w, ByteWriter strings, EnumTable t, int unit, StandardDictionary dict) {
+	private static void writeTable(ByteWriter w, ByteWriter strings, EnumTable t, int unit, ValueSource source) {
 		int n = t.distinct.size();
-		if (dict == null) {
+		if (source == null) {
 			w.writeVarint(n);
 			for (byte[] v : t.distinct) {
 				strings.writeZeroTerminated(v, unit);
@@ -263,7 +271,7 @@ public final class ColumnCodec {
 		while (used < n && t.dictIndex[used] >= 0) {
 			used++;
 		}
-		int size = dict.entries.length;
+		int size = source.entries.length;
 		w.writeVarint(used);
 		if (used < size) {
 			int bitmapBytes = (size + 7) / 8;
@@ -295,9 +303,9 @@ public final class ColumnCodec {
 		return entries[(int) i];
 	}
 
-	private static List<byte[]> readTable(ByteReader r, ByteReader sr, int unit, StandardDictionary dict, Charset charset) {
+	private static List<byte[]> readTable(ByteReader r, ByteReader sr, int unit, ValueSource source) {
 		List<byte[]> table = new ArrayList<byte[]>();
-		if (dict == null) {
+		if (source == null) {
 			int n = r.readCount(Math.min(MAX_ENUM_VALUES, available(r, sr)));
 			for (int i = 0; i < n; i++) {
 				table.add(sr.readZeroTerminated(unit));
@@ -305,7 +313,7 @@ public final class ColumnCodec {
 			return table;
 		}
 
-		byte[][] entries = dict.bytes(charset);
+		byte[][] entries = source.entries;
 		int size = entries.length;
 		int used = r.readCount(size);
 		if (used == size) {
@@ -381,7 +389,7 @@ public final class ColumnCodec {
 	 * 種類が 1 つ以下なら、ハフマン符号のビット列は無し。
 	 */
 	private static void writeHuffman(ByteWriter w, ByteWriter strings, EnumTable table, int m, int unit, Kind kind,
-			StandardDictionary dict) {
+			ValueSource source) {
 		int n = table.distinct.size();
 		w.writeVarint(n);
 
@@ -422,11 +430,11 @@ public final class ColumnCodec {
 		}
 
 		for (int symbol : order) {
-			if (dict != null && table.dictIndex[symbol] >= 0) {
+			if (source != null && table.dictIndex[symbol] >= 0) {
 				w.writeVarint(table.dictIndex[symbol] + 1);
 				continue;
 			}
-			if (dict != null) {
+			if (source != null) {
 				w.writeVarint(0);
 			}
 			strings.writeZeroTerminated(table.distinct.get(symbol), unit);
@@ -444,8 +452,7 @@ public final class ColumnCodec {
 		}
 	}
 
-	private static List<byte[]> readHuffman(ByteReader r, ByteReader sr, int unit, Kind kind, StandardDictionary dict,
-			Charset charset) {
+	private static List<byte[]> readHuffman(ByteReader r, ByteReader sr, int unit, Kind kind, ValueSource source) {
 		int n = r.readCount(Math.min(MAX_ENUM_VALUES, available(r, sr)));
 		int[] counts = null;
 		int maxLen = 0;
@@ -461,10 +468,10 @@ public final class ColumnCodec {
 			Huffman.validate(counts, maxLen, n);
 		}
 
-		byte[][] entries = dict == null ? null : dict.bytes(charset);
+		byte[][] entries = source == null ? null : source.entries;
 		List<byte[]> table = new ArrayList<byte[]>(n);
 		for (int i = 0; i < n; i++) {
-			int ref = dict == null ? 0 : r.readCount(entries.length + 1L);
+			int ref = source == null ? 0 : r.readCount(entries.length + 1L);
 			table.add(ref > 0 ? entry(entries, ref - 1) : sr.readZeroTerminated(unit));
 		}
 		int m = r.readCount(MAX_RECORDS);
@@ -529,22 +536,38 @@ public final class ColumnCodec {
 	 * 文字列の Deflate 圧縮は、辞書の選択ごとに、圧縮なしで最小だった形式と、RAW にだけ試す (列挙の形式どうしで、文字列の部分は同じため)。
 	 */
 	public static byte[] encodeBest(List<byte[]> values, int unit, Charset charset) {
+		return encodeBest(values, unit, charset, null);
+	}
+
+	/**
+	 * @param references 値の並びの元の候補にする、前の列 (null でもよい)。標準辞書の候補と同じように、サイズを比べて選ぶ。
+	 */
+	static byte[] encodeBest(List<byte[]> values, int unit, Charset charset, List<ValueSource> references) {
 		byte[] best = encode(Kind.RAW, values, unit);
-		byte[] rawDeflated = encode(Kind.RAW, values, unit, null, null, true);
+		byte[] rawDeflated = encode(Kind.RAW, values, unit, null, true);
 		if (rawDeflated.length < best.length) {
 			best = rawDeflated;
 		}
+		byte[] numeric = NumericCodec.encodeBest(values, unit, charset);
+		if (numeric != null && numeric.length < best.length) {
+			best = numeric;
+		}
 
-		EnumTable plain = buildTable(values, null, null);
-		List<StandardDictionary> options = new ArrayList<StandardDictionary>();
+		EnumTable plain = buildTable(values, null);
+		List<ValueSource> options = new ArrayList<ValueSource>();
 		if (eligible(plain, unit)) {
 			options.add(null);
 		}
 		if (charset != null) {
-			options.addAll(StandardDictionaries.candidates(plain.distinct, charset));
+			for (StandardDictionary dict : StandardDictionaries.candidates(plain.distinct, charset)) {
+				options.add(ValueSource.ofStandard(dict, charset));
+			}
+		}
+		if (references != null) {
+			options.addAll(references);
 		}
 
-		for (StandardDictionary dict : options) {
+		for (ValueSource source : options) {
 			Kind bestKind = null;
 			int bestSize = Integer.MAX_VALUE;
 			for (Kind kind : Kind.values()) {
@@ -553,9 +576,9 @@ public final class ColumnCodec {
 				}
 				byte[] candidate;
 				try {
-					candidate = encode(kind, values, unit, dict, charset);
+					candidate = encode(kind, values, unit, source, false);
 				} catch (IllegalArgumentException e) {
-					// 辞書にない値を、ゼロ終端の文字列にできない
+					// 並びにない値を、ゼロ終端の文字列にできない
 					break;
 				}
 				if (candidate.length < bestSize) {
@@ -567,7 +590,7 @@ public final class ColumnCodec {
 				}
 			}
 			if (bestKind != null) {
-				byte[] deflated = encode(bestKind, values, unit, dict, charset, true);
+				byte[] deflated = encode(bestKind, values, unit, source, true);
 				if (deflated.length < best.length) {
 					best = deflated;
 				}
@@ -594,21 +617,45 @@ public final class ColumnCodec {
 	 * @param charset 標準辞書を使った列の復号に必要。辞書を使っていない列では、null でよい。
 	 */
 	public static List<byte[]> decode(byte[] payload, int unit, Charset charset) {
+		return decode(payload, unit, charset, null);
+	}
+
+	/**
+	 * @param earlier 前の列の値。前の列の値の並びを使った列の復号に必要。使っていない列では、null でよい。
+	 */
+	static List<byte[]> decode(byte[] payload, int unit, Charset charset, List<List<byte[]>> earlier) {
 		ByteReader r = new ByteReader(payload, 0);
 		int head = r.readByte();
+		if (NumericCodec.isNumeric(head)) {
+			return NumericCodec.decode(payload, unit);
+		}
 		boolean deflate = (head & DEFLATE_FLAG) != 0;
-		Kind kind = Kind.of(head & ~(DICT_FLAG | DEFLATE_FLAG));
-		StandardDictionary dict = null;
+		Kind kind = Kind.of(head & ~(DICT_FLAG | REF_FLAG | DEFLATE_FLAG));
+		ValueSource source = null;
+		if ((head & DICT_FLAG) != 0 && (head & REF_FLAG) != 0) {
+			throw new IllegalArgumentException("both a standard dictionary and an earlier column");
+		}
 		if ((head & DICT_FLAG) != 0) {
 			if (kind == Kind.RAW || charset == null) {
 				throw new IllegalArgumentException("cannot read a column that uses a standard dictionary");
 			}
 			int id = r.readCount(0xFFFF);
 			int version = r.readCount(0xFFFF);
-			dict = StandardDictionaries.get(id, version);
+			StandardDictionary dict = StandardDictionaries.get(id, version);
 			if (dict == null) {
 				throw new IllegalArgumentException("unknown standard dictionary: " + id + " v" + version);
 			}
+			source = ValueSource.ofStandard(dict, charset);
+		}
+		else if ((head & REF_FLAG) != 0) {
+			if (kind == Kind.RAW || earlier == null) {
+				throw new IllegalArgumentException("cannot read a column that uses an earlier column");
+			}
+			int ref = r.readCount(0xFFFFF);
+			if (ref >= earlier.size()) {
+				throw new IllegalArgumentException("bad reference to an earlier column");
+			}
+			source = ValueSource.ofColumn(ref, earlier.get(ref));
 		}
 
 		ByteReader sr = r;
@@ -626,10 +673,10 @@ public final class ColumnCodec {
 			}
 		}
 		else if (kind.huffman) {
-			result = readHuffman(r, sr, unit, kind, dict, charset);
+			result = readHuffman(r, sr, unit, kind, source);
 		}
 		else {
-			List<byte[]> table = readTable(r, sr, unit, dict, charset);
+			List<byte[]> table = readTable(r, sr, unit, source);
 			int n = table.size();
 			int m = r.readCount(MAX_RECORDS);
 			if (m > 0 && n == 0) {

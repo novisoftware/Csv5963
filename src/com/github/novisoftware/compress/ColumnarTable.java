@@ -115,7 +115,7 @@ public final class ColumnarTable {
 			byte[] payload = share ? ColumnLink.tryEncode(c, columns, matches) : null;
 			if (payload == null) {
 				payload = forced == null
-						? ColumnCodec.encodeBest(values, unit, charset)
+						? ColumnCodec.encodeBest(values, unit, charset, ColumnLink.references(c, ids))
 						: ColumnCodec.encodeOrRaw(forced, values, unit);
 				byte[] function = share ? ColumnLink.tryEncodeFunction(c, columns, ids, unit, charset, payload.length) : null;
 				if (function != null) {
@@ -187,7 +187,7 @@ public final class ColumnarTable {
 			byte[] payload = r.readLengthPrefixed();
 			List<byte[]> values = ColumnLink.isLink(payload)
 					? ColumnLink.decode(payload, c, decoded, unit, charset)
-					: ColumnCodec.decode(payload, unit, charset);
+					: ColumnCodec.decode(payload, unit, charset, decoded);
 			decoded.add(values);
 			int next = 0;
 			for (int i = dataStart; i < n; i++) {

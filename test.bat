@@ -21,4 +21,7 @@ java -cp bin com.github.novisoftware.compress.CompressorTest
 if errorlevel 1 exit /b 1
 
 java -cp bin com.github.novisoftware.compress.DictionaryTest
+if errorlevel 1 exit /b 1
+
+java -cp bin com.github.novisoftware.compress.NumericTest
 exit /b %errorlevel%

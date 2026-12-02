@@ -692,6 +692,159 @@ public class DictionaryTest {
 				&& Deflate.inflate(Deflate.compress(new byte[0]), 0).length == 0);
 	}
 
+	/** 前の列の値の並びを使う (起点と終点のように、ほぼ同じ値の集合を持つ列) テスト。 */
+	private static void testReferences() {
+		Random random = new Random(91);
+		String[] words = { "営業所", "車庫前", "ターミナル", "病院", "大学", "高等学校", "市民会館", "公園" };
+		List<byte[]> stops = new ArrayList<byte[]>();
+		for (int i = 0; i < 130; i++) {
+			stops.add((words[i % words.length] + (i * 37 % 101) + "丁目" + words[(i * 5) % words.length]).getBytes(UTF8));
+		}
+		List<byte[]> start = new ArrayList<byte[]>();
+		List<byte[]> end = new ArrayList<byte[]>();
+		for (int i = 0; i < 600; i++) {
+			start.add(stops.get(i < 125 ? i : random.nextInt(125)));
+			end.add(stops.get(5 + random.nextInt(125)));
+		}
+		List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
+		columns.add(start);
+		columns.add(end);
+		List<ColumnLink.Ids> ids = new ArrayList<ColumnLink.Ids>();
+		for (List<byte[]> column : columns) {
+			ids.add(new ColumnLink.Ids(column));
+		}
+
+		List<ValueSource> refs = ColumnLink.references(1, ids);
+		check("nearly the same set is a candidate", refs.size() == 1 && refs.get(0).column == 0);
+		check("the first column has no candidate", ColumnLink.references(0, ids).isEmpty());
+
+		int own = ColumnCodec.encodeBest(end, 1, UTF8).length;
+		byte[] shared = ColumnCodec.encodeBest(end, 1, UTF8, refs);
+		System.out.println("end column (125 values, 600 records): " + own + " bytes alone, " + shared.length + " bytes with the start column's values");
+		check("a reference to the earlier column is chosen", (shared[0] & ColumnCodec.REF_FLAG) != 0 && shared.length < own);
+		check("a reference decodes", same(end, ColumnCodec.decode(shared, 1, UTF8, columns.subList(0, 1))));
+
+		boolean ok = true;
+		for (Kind kind : Kind.values()) {
+			if (kind == Kind.RAW) {
+				continue;
+			}
+			for (boolean deflate : new boolean[] { false, true }) {
+				try {
+					byte[] payload = ColumnCodec.encode(kind, end, 1, refs.get(0), deflate);
+					ok &= (payload[0] & ColumnCodec.REF_FLAG) != 0 && (payload[0] & ColumnCodec.DICT_FLAG) == 0;
+					ok &= same(end, ColumnCodec.decode(payload, 1, null, columns.subList(0, 1)));
+				} catch (RuntimeException e) {
+					ok = false;
+					System.out.println("reference " + kind + ": " + e);
+				}
+			}
+		}
+		check("references round trip for every kind", ok);
+
+		// 候補の判定
+		List<byte[]> few = new ArrayList<byte[]>();
+		for (int i = 0; i < 10; i++) {
+			few.add(i == 0 ? stops.get(0) : ("別の値" + i).getBytes(UTF8));
+		}
+		List<byte[]> disjoint = new ArrayList<byte[]>();
+		for (int i = 0; i < 10; i++) {
+			disjoint.add(("無関係" + i).getBytes(UTF8));
+		}
+		List<byte[]> half = new ArrayList<byte[]>();
+		for (int i = 0; i < 10; i++) {
+			half.add(i < 5 ? stops.get(i) : ("半分の値" + i).getBytes(UTF8));
+		}
+		List<byte[]> single = new ArrayList<byte[]>();
+		for (int i = 0; i < 10; i++) {
+			single.add(stops.get(0));
+		}
+		List<List<byte[]>> others = new ArrayList<List<byte[]>>();
+		others.add(start);
+		others.add(few);
+		others.add(disjoint);
+		others.add(half);
+		others.add(single);
+		others.add(start);
+		others.add(start);
+		others.add(start);
+		List<ColumnLink.Ids> otherIds = new ArrayList<ColumnLink.Ids>();
+		for (List<byte[]> column : others) {
+			otherIds.add(new ColumnLink.Ids(column));
+		}
+		check("one common value is not enough", ColumnLink.references(1, otherIds).isEmpty());
+		check("a disjoint set is not a candidate", ColumnLink.references(2, otherIds).isEmpty());
+		check("half of the values in common is a candidate", ColumnLink.references(3, otherIds).size() == 1);
+		check("a column with one value has no candidate", ColumnLink.references(4, otherIds).isEmpty());
+		List<ValueSource> capped = ColumnLink.references(7, otherIds);
+		check("at most " + ColumnLink.MAX_REFERENCES + " candidates, the most common first",
+				capped.size() == ColumnLink.MAX_REFERENCES && capped.get(0).column == 0);
+
+		// 不正なデータ
+		check("reference without earlier columns fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(shared, 1, UTF8);
+			}
+		}));
+		check("reference to a missing column fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(new byte[] { 0x21, 5, 0, 0, 0 }, 1, UTF8, columns.subList(0, 1));
+			}
+		}));
+		check("RAW with a reference fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(new byte[] { 0x20, 0, 0 }, 1, UTF8, columns.subList(0, 1));
+			}
+		}));
+		check("both flags fail", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnCodec.decode(new byte[] { (byte) 0xA1, 0, 0, 0, 0 }, 1, UTF8, columns.subList(0, 1));
+			}
+		}));
+		boolean truncated = true;
+		for (int len = 0; len < shared.length; len++) {
+			final byte[] prefix = Arrays.copyOf(shared, len);
+			truncated &= throwsIllegalArgument(new Runnable() {
+				public void run() {
+					ColumnCodec.decode(prefix, 1, UTF8, columns.subList(0, 1));
+				}
+			});
+		}
+		check("truncated reference column", truncated);
+		boolean noOther = true;
+		for (int i = 0; i < 5000; i++) {
+			byte[] junk = new byte[1 + random.nextInt(30)];
+			random.nextBytes(junk);
+			junk[0] = (byte) (random.nextInt(9) | 0x20 | (random.nextBoolean() ? 0x40 : 0));
+			if (junk.length > 1) {
+				junk[1] = 0;
+			}
+			try {
+				ColumnCodec.decode(junk, 1, UTF8, columns.subList(0, 1));
+			} catch (IllegalArgumentException e) {
+				// 期待どおり
+			} catch (RuntimeException e) {
+				noOther = false;
+				System.out.println("unexpected: " + e);
+			}
+		}
+		check("junk reference columns", noOther);
+
+		// 表全体
+		List<List<byte[]>> bodies = new ArrayList<List<byte[]>>();
+		for (int i = 0; i < start.size(); i++) {
+			List<byte[]> record = new ArrayList<byte[]>();
+			record.add(start.get(i));
+			record.add(end.get(i));
+			bodies.add(record);
+		}
+		for (Charset charset : new Charset[] { null, UTF8 }) {
+			byte[] table = ColumnarTable.encode(bodies, 1, false, null, charset);
+			check("table with a reference round trips (" + charset + ")", sameTable(bodies, ColumnarTable.decode(table, charset)));
+			System.out.println("start / end table (" + charset + "): " + table.length + " bytes");
+		}
+	}
+
 	private static void testRandomTables() {
 		Random random = new Random(51);
 		Charset[] charsets = { UTF8, MS932, UTF16LE, UTF16BE };
@@ -707,7 +860,7 @@ public class DictionaryTest {
 			List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
 			List<List<byte[]>> shared = alignedColumns(random, charset, rows, ids);
 			for (int c = 0; c < columnCount; c++) {
-				switch (random.nextInt(5)) {
+				switch (random.nextInt(6)) {
 				case 0:
 					columns.add(shared.get(random.nextInt(shared.size())));
 					break;
@@ -726,6 +879,16 @@ public class DictionaryTest {
 						derived.add(d);
 					}
 					columns.add(derived);
+					break;
+				case 4:
+					// 前の列とほぼ同じ値の集合 (一部は新しい値)
+					List<byte[]> similar = new ArrayList<byte[]>();
+					List<byte[]> pool = c > 0 ? columns.get(random.nextInt(c)) : shared.get(0);
+					for (int i = 0; i < rows; i++) {
+						similar.add(!pool.isEmpty() && random.nextInt(8) != 0
+								? pool.get(random.nextInt(pool.size())) : ("n" + random.nextInt(4)).getBytes(charset));
+					}
+					columns.add(similar);
 					break;
 				default:
 					List<byte[]> text = new ArrayList<byte[]>();
@@ -805,6 +968,7 @@ public class DictionaryTest {
 		testLinks();
 		testFunctionLinks();
 		testDeflate();
+		testReferences();
 		testRandomTables();
 		testCompressor();
 

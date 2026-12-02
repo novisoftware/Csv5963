@@ -35,20 +35,60 @@ final class ColumnLink {
 		final int[] id;
 		final int distinct;
 
+		/** 異なる値 (出現順) と、その番号。 */
+		final List<byte[]> distinctValues = new ArrayList<byte[]>();
+		final Map<ByteKey, Integer> index = new HashMap<ByteKey, Integer>();
+
 		Ids(List<byte[]> values) {
 			id = new int[values.size()];
-			Map<ByteKey, Integer> seen = new HashMap<ByteKey, Integer>();
 			for (int i = 0; i < id.length; i++) {
 				ByteKey key = new ByteKey(values.get(i));
-				Integer d = seen.get(key);
+				Integer d = index.get(key);
 				if (d == null) {
-					d = seen.size();
-					seen.put(key, d);
+					d = index.size();
+					index.put(key, d);
+					distinctValues.add(values.get(i));
 				}
 				id[i] = d;
 			}
-			distinct = seen.size();
+			distinct = index.size();
 		}
+	}
+
+	/** 値の並びの元の候補にする、前の列の数の上限。 */
+	static final int MAX_REFERENCES = 3;
+
+	/**
+	 * 値の表を、前の列の値の並びで持つ候補を選ぶ。
+	 * この列の異なる値のうち、前の列にもある値が 2 個以上で、半分以上のとき、その前の列を候補にする。
+	 * 共通の値が多い順に、MAX_REFERENCES 個まで。実際に使うかどうかは、符号化したサイズを比べて決める。
+	 */
+	static List<ValueSource> references(int column, List<Ids> ids) {
+		Ids target = ids.get(column);
+		final List<int[]> found = new ArrayList<int[]>();
+		for (int k = 0; k < column; k++) {
+			Ids src = ids.get(k);
+			int common = 0;
+			for (byte[] v : target.distinctValues) {
+				if (src.index.containsKey(new ByteKey(v))) {
+					common++;
+				}
+			}
+			if (common >= 2 && common * 2 >= target.distinct) {
+				found.add(new int[] { k, common });
+			}
+		}
+		java.util.Collections.sort(found, new java.util.Comparator<int[]>() {
+			public int compare(int[] a, int[] b) {
+				return b[1] != a[1] ? b[1] - a[1] : a[0] - b[0];
+			}
+		});
+		List<ValueSource> result = new ArrayList<ValueSource>();
+		for (int i = 0; i < found.size() && i < MAX_REFERENCES; i++) {
+			int k = found.get(i)[0];
+			result.add(ValueSource.ofColumn(k, ids.get(k).distinctValues, ids.get(k).index));
+		}
+		return result;
 	}
 
 	/**
@@ -101,7 +141,7 @@ final class ColumnLink {
 		if (ref >= column || ref >= earlier.size()) {
 			throw new IllegalArgumentException("bad column link");
 		}
-		List<byte[]> mapping = ColumnCodec.decode(r.readBytes(r.remaining()), unit, charset);
+		List<byte[]> mapping = ColumnCodec.decode(r.readBytes(r.remaining()), unit, charset, earlier);
 		Map<ByteKey, Integer> seen = new HashMap<ByteKey, Integer>();
 		List<byte[]> result = new ArrayList<byte[]>(earlier.get(ref).size());
 		for (byte[] value : earlier.get(ref)) {
