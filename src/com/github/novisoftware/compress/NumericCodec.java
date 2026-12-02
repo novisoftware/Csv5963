@@ -26,7 +26,7 @@ final class NumericCodec {
 	static final int PACKED = 11;
 	static final int DELTA = 12;
 
-	/** 数値の列の形式の番号は、これ以上。 */
+	/** 数値の列の形式の番号 (PACKED、DELTA)。 */
 	static final int FIRST_ID = PACKED;
 
 	/** 10 進で扱える桁数の上限。long に収まる。 */
@@ -40,7 +40,8 @@ final class NumericCodec {
 
 	/** 形式の番号のバイトが、数値の列を表すか。 */
 	static boolean isNumeric(int head) {
-		return (head & (ColumnCodec.DICT_FLAG | ColumnCodec.DEFLATE_FLAG | ColumnCodec.REF_FLAG)) == 0 && head >= FIRST_ID;
+		return (head & (ColumnCodec.DICT_FLAG | ColumnCodec.DEFLATE_FLAG | ColumnCodec.REF_FLAG)) == 0
+				&& (head == PACKED || head == DELTA);
 	}
 
 	/** 列を数値として読んだ結果。 */

@@ -652,7 +652,7 @@ public final class ColumnCodec {
 				throw new IllegalArgumentException("cannot read a column that uses an earlier column");
 			}
 			int ref = r.readCount(0xFFFFF);
-			if (ref >= earlier.size()) {
+			if (ref >= earlier.size() || earlier.get(ref) == null) {
 				throw new IllegalArgumentException("bad reference to an earlier column");
 			}
 			source = ValueSource.ofColumn(ref, earlier.get(ref));

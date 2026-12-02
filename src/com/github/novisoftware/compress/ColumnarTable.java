@@ -94,30 +94,51 @@ public final class ColumnarTable {
 		}
 
 		boolean share = forced == null;
+
+		// 連結で決まる列 (部品は、前後どちらの列でもよい)。他の列のリンクの参照先には、しない (復号の順序が循環しないように)。
+		boolean[] derived = new boolean[maxColumns];
+		byte[][] concatenations = new byte[maxColumns][];
+		List<List<byte[]>> linkable = columns;
+		if (share) {
+			for (int c = 0; c < maxColumns; c++) {
+				concatenations[c] = ColumnLink.tryEncodeConcat(c, columns, derived);
+				derived[c] = concatenations[c] != null;
+			}
+			linkable = new ArrayList<List<byte[]>>(columns);
+			for (int c = 0; c < maxColumns; c++) {
+				if (derived[c]) {
+					linkable.set(c, new ArrayList<byte[]>());
+				}
+			}
+		}
+
 		List<List<Match>> matches = null;
 		if (share && charset != null) {
 			matches = new ArrayList<List<Match>>();
-			for (List<byte[]> values : columns) {
-				matches.add(StandardDictionaries.fullMatches(values, charset));
+			for (int c = 0; c < maxColumns; c++) {
+				matches.add(derived[c] ? new ArrayList<Match>() : StandardDictionaries.fullMatches(columns.get(c), charset));
 			}
 		}
 
 		List<ColumnLink.Ids> ids = null;
 		if (share) {
 			ids = new ArrayList<ColumnLink.Ids>();
-			for (List<byte[]> values : columns) {
+			for (List<byte[]> values : linkable) {
 				ids.add(new ColumnLink.Ids(values));
 			}
 		}
 
 		for (int c = 0; c < maxColumns; c++) {
 			List<byte[]> values = columns.get(c);
-			byte[] payload = share ? ColumnLink.tryEncode(c, columns, matches) : null;
+			byte[] payload = share ? concatenations[c] : null;
+			if (payload == null && share) {
+				payload = ColumnLink.tryEncode(c, linkable, matches);
+			}
 			if (payload == null) {
 				payload = forced == null
 						? ColumnCodec.encodeBest(values, unit, charset, ColumnLink.references(c, ids))
 						: ColumnCodec.encodeOrRaw(forced, values, unit);
-				byte[] function = share ? ColumnLink.tryEncodeFunction(c, columns, ids, unit, charset, payload.length) : null;
+				byte[] function = share ? ColumnLink.tryEncodeFunction(c, linkable, ids, unit, charset, payload.length) : null;
 				if (function != null) {
 					payload = function;
 				}
@@ -181,14 +202,48 @@ public final class ColumnarTable {
 			throw new IllegalArgumentException("bad column count");
 		}
 
-		// 列ごとに復号して、レコードの順に、項目を戻す。列 c を持つレコードは、列の値を先頭から順に使う。
-		List<List<byte[]>> decoded = new ArrayList<List<byte[]>>();
+		// 列ごとに復号する。連結の列は、部品の列 (前後どちらでもよい) を復号した後に復号する。
+		List<byte[]> payloads = new ArrayList<byte[]>();
 		for (int c = 0; c < maxColumns; c++) {
-			byte[] payload = r.readLengthPrefixed();
-			List<byte[]> values = ColumnLink.isLink(payload)
-					? ColumnLink.decode(payload, c, decoded, unit, charset)
-					: ColumnCodec.decode(payload, unit, charset, decoded);
-			decoded.add(values);
+			payloads.add(r.readLengthPrefixed());
+		}
+		List<List<byte[]>> decoded = new ArrayList<List<byte[]>>();
+		List<Integer> pending = new ArrayList<Integer>();
+		for (int c = 0; c < maxColumns; c++) {
+			byte[] payload = payloads.get(c);
+			if (ColumnLink.isConcat(payload)) {
+				decoded.add(null);
+				pending.add(c);
+			}
+			else {
+				decoded.add(ColumnLink.isLink(payload)
+						? ColumnLink.decode(payload, c, decoded, unit, charset)
+						: ColumnCodec.decode(payload, unit, charset, decoded));
+			}
+		}
+		while (!pending.isEmpty()) {
+			boolean progress = false;
+			for (int i = 0; i < pending.size(); i++) {
+				int c = pending.get(i);
+				byte[] payload = payloads.get(c);
+				boolean ready = true;
+				for (int part : ColumnLink.concatParts(payload)) {
+					ready &= part < maxColumns && decoded.get(part) != null;
+				}
+				if (ready) {
+					decoded.set(c, ColumnLink.decode(payload, c, decoded, unit, charset));
+					pending.remove(i--);
+					progress = true;
+				}
+			}
+			if (!progress) {
+				throw new IllegalArgumentException("unresolved concatenation");
+			}
+		}
+
+		// レコードの順に、項目を戻す。列 c を持つレコードは、列の値を先頭から順に使う。
+		for (int c = 0; c < maxColumns; c++) {
+			List<byte[]> values = decoded.get(c);
 			int next = 0;
 			for (int i = dataStart; i < n; i++) {
 				if (counts[i] > c) {

@@ -15,6 +15,7 @@ import com.github.novisoftware.compress.StandardDictionaries.Match;
  * 形式の番号 9, 前の列の番号, 0 (同じ内容の列)
  * 形式の番号 9, 前の列の番号, 元の辞書の ID, 版, 対応先の辞書の ID, 版 (同じ family の辞書で、項目の番号が対応する列)
  * 形式の番号 10, 前の列の番号, ColumnCodec の符号化結果 (関数従属: 前の列の値の種類を出現順に並べたときの、対応する値のリスト)
+ * 形式の番号 13, 区切りの長さ, 区切り, 部品の列の数, 部品の列の番号 × 部品の列の数 (連結: 部品の列の値を、区切りを挟んで並べた列。部品は、前後どちらの列でもよい)
  * </pre>
  */
 final class ColumnLink {
@@ -26,8 +27,17 @@ final class ColumnLink {
 	/** 前の列の値から、この列の値が決まる (関数従属)。 */
 	static final int FUNCTION_ID = 10;
 
+	/** 他の列の値を連結した列。 */
+	static final int CONCAT_ID = 13;
+
 	static boolean isLink(byte[] payload) {
-		return payload.length > 0 && ((payload[0] & 0xFF) == ID || (payload[0] & 0xFF) == FUNCTION_ID);
+		return payload.length > 0
+				&& ((payload[0] & 0xFF) == ID || (payload[0] & 0xFF) == FUNCTION_ID || (payload[0] & 0xFF) == CONCAT_ID);
+	}
+
+	/** 連結の列か。連結の列は、前の列を参照する他の列より後に復号する。 */
+	static boolean isConcat(byte[] payload) {
+		return payload.length > 0 && (payload[0] & 0xFF) == CONCAT_ID;
 	}
 
 	/** 列の値の種類を、出現順に 0, 1, ... と数えたときの、レコードごとの番号。 */
@@ -138,7 +148,7 @@ final class ColumnLink {
 
 	private static List<byte[]> decodeFunction(ByteReader r, int column, List<List<byte[]>> earlier, int unit, Charset charset) {
 		int ref = r.readCount(0xFFFFF);
-		if (ref >= column || ref >= earlier.size()) {
+		if (ref >= column || ref >= earlier.size() || earlier.get(ref) == null) {
 			throw new IllegalArgumentException("bad column link");
 		}
 		List<byte[]> mapping = ColumnCodec.decode(r.readBytes(r.remaining()), unit, charset, earlier);
@@ -158,6 +168,240 @@ final class ColumnLink {
 		}
 		if (seen.size() != mapping.size()) {
 			throw new IllegalArgumentException("too many values in a function link");
+		}
+		return result;
+	}
+
+	/** 連結の部品にする列の数の上限。 */
+	static final int MAX_PARTS = 4;
+
+	/** 連結の区切りの長さの上限 (バイト)。 */
+	static final int MAX_SEPARATOR = 16;
+
+	/** 1 つの列について、調べる連結の組み合わせの数の上限。 */
+	private static final int MAX_RULES = 8;
+	private static final int MAX_STEPS = 10000;
+
+	/** 連結の組み合わせ (部品の列の番号と、区切り)。 */
+	private static final class Rule {
+		final int[] columns;
+		final byte[] separator;
+
+		Rule(int[] columns, byte[] separator) {
+			this.columns = columns;
+			this.separator = separator;
+		}
+	}
+
+	private static boolean startsWith(byte[] a, int pos, byte[] prefix) {
+		if (pos + prefix.length > a.length) {
+			return false;
+		}
+		for (int i = 0; i < prefix.length; i++) {
+			if (a[pos + i] != prefix[i]) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean contains(byte[] a, byte[] part) {
+		for (int pos = 0; pos + part.length <= a.length; pos++) {
+			if (startsWith(a, pos, part)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * 1 つのレコード (t) を、部品の列の値 (pivot) を並べたものとして分解する組み合わせを探す。
+	 * 最初の部品の後で、区切り (0 〜 MAX_SEPARATOR バイト) を決め、以降は同じ区切りで、部品を並べる。
+	 */
+	private static void search(byte[] t, byte[][] pivot, int[] candidates, int[] chosen, int depth, int pos, byte[] separator,
+			List<Rule> rules, int[] steps) {
+		for (int c = 0; c < candidates.length; c++) {
+			if (++steps[0] > MAX_STEPS || rules.size() >= MAX_RULES) {
+				return;
+			}
+			byte[] part = pivot[c];
+			if (!startsWith(t, pos, part)) {
+				continue;
+			}
+			chosen[depth] = candidates[c];
+			int end = pos + part.length;
+			if (end == t.length) {
+				if (depth >= 1) {
+					rules.add(new Rule(Arrays.copyOf(chosen, depth + 1), separator));
+				}
+				continue;
+			}
+			if (depth + 1 >= MAX_PARTS) {
+				continue;
+			}
+			if (depth == 0) {
+				for (int s = 0; s <= MAX_SEPARATOR && end + s < t.length; s++) {
+					search(t, pivot, candidates, chosen, 1, end + s, Arrays.copyOfRange(t, end, end + s), rules, steps);
+				}
+			}
+			else if (startsWith(t, end, separator) && end + separator.length < t.length) {
+				search(t, pivot, candidates, chosen, depth + 1, end + separator.length, separator, rules, steps);
+			}
+		}
+	}
+
+	/** rule で、列のすべてのレコードが再現できるか。 */
+	private static boolean verify(Rule rule, List<byte[]> values, List<List<byte[]>> columns) {
+		for (int r = 0; r < values.size(); r++) {
+			byte[] t = values.get(r);
+			int pos = 0;
+			for (int j = 0; j < rule.columns.length; j++) {
+				if (j > 0) {
+					if (!startsWith(t, pos, rule.separator)) {
+						return false;
+					}
+					pos += rule.separator.length;
+				}
+				byte[] part = columns.get(rule.columns[j]).get(r);
+				if (!startsWith(t, pos, part)) {
+					return false;
+				}
+				pos += part.length;
+			}
+			if (pos != t.length) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * 他の列の値を連結した列を、部品の列の番号だけにする。連結で決まらなければ null。
+	 * 部品は、前後どちらの列でもよいが、連結の列として決まった列 (derived) は、部品にしない (復号の順序が循環しないため)。
+	 * すべての組み合わせを試すのではなく、最も長い値のレコード 1 つを分解して、組み合わせの候補を作り、全レコードで確かめる。
+	 *
+	 * @param derived 連結の列として決まった列
+	 */
+	static byte[] tryEncodeConcat(int column, List<List<byte[]>> columns, boolean[] derived) {
+		List<byte[]> values = columns.get(column);
+		int n = values.size();
+		if (n < 2) {
+			return null;
+		}
+		int pivotRow = -1;
+		int longest = 0;
+		for (int r = 0; r < n; r++) {
+			if (values.get(r).length > longest) {
+				longest = values.get(r).length;
+				pivotRow = r;
+			}
+		}
+		if (pivotRow < 0) {
+			return null;
+		}
+		byte[] t = values.get(pivotRow);
+
+		List<Integer> usable = new ArrayList<Integer>();
+		for (int k = 0; k < columns.size(); k++) {
+			if (k == column || derived[k] || columns.get(k).size() != n) {
+				continue;
+			}
+			byte[] part = columns.get(k).get(pivotRow);
+			if (part.length > 0 && part.length < t.length && contains(t, part)) {
+				usable.add(k);
+			}
+		}
+		if (usable.size() < 2) {
+			return null;
+		}
+		int[] candidates = new int[usable.size()];
+		byte[][] pivot = new byte[candidates.length][];
+		for (int i = 0; i < candidates.length; i++) {
+			candidates[i] = usable.get(i);
+			pivot[i] = columns.get(candidates[i]).get(pivotRow);
+		}
+
+		List<Rule> rules = new ArrayList<Rule>();
+		search(t, pivot, candidates, new int[MAX_PARTS], 0, 0, new byte[0], rules, new int[1]);
+
+		Rule best = null;
+		for (Rule rule : rules) {
+			if ((best == null || rule.columns.length < best.columns.length) && verify(rule, values, columns)) {
+				best = rule;
+			}
+		}
+		if (best == null) {
+			return null;
+		}
+		ByteWriter w = new ByteWriter();
+		w.writeByte(CONCAT_ID);
+		w.writeLengthPrefixed(best.separator);
+		w.writeVarint(best.columns.length);
+		for (int k : best.columns) {
+			w.writeVarint(k);
+		}
+		return w.toByteArray();
+	}
+
+	/** 連結の列の、部品の列の番号。 */
+	static int[] concatParts(byte[] payload) {
+		ByteReader r = new ByteReader(payload, 0);
+		if (r.readByte() != CONCAT_ID) {
+			throw new IllegalArgumentException("not a concatenation");
+		}
+		r.readBytes(r.readCount(MAX_SEPARATOR));
+		int count = r.readCount(MAX_PARTS);
+		if (count < 2) {
+			throw new IllegalArgumentException("bad concatenation");
+		}
+		int[] columns = new int[count];
+		for (int i = 0; i < count; i++) {
+			columns[i] = r.readCount(0xFFFFF);
+		}
+		return columns;
+	}
+
+	private static List<byte[]> decodeConcat(ByteReader r, int column, List<List<byte[]>> columns) {
+		byte[] separator = r.readBytes(r.readCount(MAX_SEPARATOR));
+		int count = r.readCount(MAX_PARTS);
+		if (count < 2) {
+			throw new IllegalArgumentException("bad concatenation");
+		}
+		List<List<byte[]>> parts = new ArrayList<List<byte[]>>();
+		for (int i = 0; i < count; i++) {
+			int k = r.readCount(0xFFFFF);
+			if (k == column || k >= columns.size() || columns.get(k) == null) {
+				throw new IllegalArgumentException("bad part of a concatenation");
+			}
+			parts.add(columns.get(k));
+		}
+		if (r.remaining() != 0) {
+			throw new IllegalArgumentException("trailing data in a concatenation");
+		}
+		int n = parts.get(0).size();
+		for (List<byte[]> part : parts) {
+			if (part.size() != n) {
+				throw new IllegalArgumentException("parts of a concatenation differ in length");
+			}
+		}
+		List<byte[]> result = new ArrayList<byte[]>(n);
+		for (int i = 0; i < n; i++) {
+			int length = separator.length * (count - 1);
+			for (List<byte[]> part : parts) {
+				length += part.get(i).length;
+			}
+			byte[] value = new byte[length];
+			int pos = 0;
+			for (int j = 0; j < count; j++) {
+				if (j > 0) {
+					System.arraycopy(separator, 0, value, pos, separator.length);
+					pos += separator.length;
+				}
+				byte[] p = parts.get(j).get(i);
+				System.arraycopy(p, 0, value, pos, p.length);
+				pos += p.length;
+			}
+			result.add(value);
 		}
 		return result;
 	}
@@ -222,11 +466,14 @@ final class ColumnLink {
 		if (id == FUNCTION_ID) {
 			return decodeFunction(r, column, earlier, unit, charset);
 		}
+		if (id == CONCAT_ID) {
+			return decodeConcat(r, column, earlier);
+		}
 		if (id != ID) {
 			throw new IllegalArgumentException("not a column link");
 		}
 		int ref = r.readCount(0xFFFFF);
-		if (ref >= column || ref >= earlier.size()) {
+		if (ref >= column || ref >= earlier.size() || earlier.get(ref) == null) {
 			throw new IllegalArgumentException("bad column link");
 		}
 		List<byte[]> source = earlier.get(ref);

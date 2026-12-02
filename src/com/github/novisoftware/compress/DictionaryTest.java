@@ -3,6 +3,7 @@ package com.github.novisoftware.compress;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
@@ -845,6 +846,264 @@ public class DictionaryTest {
 		}
 	}
 
+	/** 他の列の値を連結した列のテスト。 */
+	private static void testConcatLinks() {
+		Random random = new Random(141);
+		int rows = 200;
+		List<byte[]> codeA = new ArrayList<byte[]>();
+		List<byte[]> codeB = new ArrayList<byte[]>();
+		List<byte[]> joined = new ArrayList<byte[]>();
+		for (int i = 0; i < rows; i++) {
+			String a = String.format("%05d", random.nextInt(1500));
+			String b = String.format("%03d", random.nextInt(20) * 100 + 1);
+			codeA.add(a.getBytes(UTF8));
+			codeB.add(b.getBytes(UTF8));
+			joined.add((a + b).getBytes(UTF8));
+		}
+
+		// 連結の列が、部品の列より前にある
+		List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
+		columns.add(joined);
+		columns.add(codeA);
+		columns.add(codeB);
+		boolean[] derived = new boolean[3];
+		byte[] link = ColumnLink.tryEncodeConcat(0, columns, derived);
+		check("concatenation of later columns", link != null && Arrays.equals(link, new byte[] { 13, 0, 2, 1, 2 }));
+		check("concatenation decodes", link != null
+				&& same(joined, ColumnLink.decode(link, 0, Arrays.asList(null, codeA, codeB), 1, null)));
+		check("a part is not a concatenation of itself", ColumnLink.tryEncodeConcat(1, columns, derived) == null);
+		derived[2] = true;
+		check("a derived column is not a part", ColumnLink.tryEncodeConcat(0, columns, derived) == null);
+
+		// 区切りがある (年月日)
+		List<byte[]> year = new ArrayList<byte[]>();
+		List<byte[]> month = new ArrayList<byte[]>();
+		List<byte[]> day = new ArrayList<byte[]>();
+		List<byte[]> date = new ArrayList<byte[]>();
+		for (int i = 0; i < rows; i++) {
+			String y = String.valueOf(2000 + random.nextInt(30));
+			String m = String.valueOf(1 + random.nextInt(12));
+			String d = String.valueOf(1 + random.nextInt(28));
+			year.add(y.getBytes(UTF8));
+			month.add(m.getBytes(UTF8));
+			day.add(d.getBytes(UTF8));
+			date.add((y + "-" + m + "-" + d).getBytes(UTF8));
+		}
+		List<List<byte[]>> dateColumns = new ArrayList<List<byte[]>>();
+		dateColumns.add(year);
+		dateColumns.add(month);
+		dateColumns.add(day);
+		dateColumns.add(date);
+		byte[] dateLink = ColumnLink.tryEncodeConcat(3, dateColumns, new boolean[4]);
+		check("concatenation with a separator", dateLink != null && Arrays.equals(dateLink, new byte[] { 13, 1, '-', 3, 0, 1, 2 }));
+		check("concatenation with a separator decodes", dateLink != null
+				&& same(date, ColumnLink.decode(dateLink, 3, dateColumns.subList(0, 3), 1, null)));
+
+		// 区切りが複数バイト、UTF-16
+		for (Charset charset : new Charset[] { UTF8, UTF16LE, UTF16BE }) {
+			List<byte[]> first = new ArrayList<byte[]>();
+			List<byte[]> second = new ArrayList<byte[]>();
+			List<byte[]> both = new ArrayList<byte[]>();
+			for (int i = 0; i < 50; i++) {
+				String a = "姓" + random.nextInt(30);
+				String b = "名" + random.nextInt(30);
+				first.add(a.getBytes(charset));
+				second.add(b.getBytes(charset));
+				both.add((a + "　/ " + b).getBytes(charset));
+			}
+			List<List<byte[]>> cols = new ArrayList<List<byte[]>>();
+			cols.add(first);
+			cols.add(second);
+			cols.add(both);
+			byte[] l = ColumnLink.tryEncodeConcat(2, cols, new boolean[3]);
+			check(charset + " concatenation with a long separator", l != null
+					&& same(both, ColumnLink.decode(l, 2, cols.subList(0, 2), unit(charset), null)));
+		}
+
+		// 連結ではない列
+		List<byte[]> noise = new ArrayList<byte[]>();
+		for (int i = 0; i < rows; i++) {
+			noise.add(String.format("%08d", random.nextInt(100000000)).getBytes(UTF8));
+		}
+		List<List<byte[]>> others = new ArrayList<List<byte[]>>();
+		others.add(codeA);
+		others.add(codeB);
+		others.add(noise);
+		check("random column is not a concatenation", ColumnLink.tryEncodeConcat(2, others, new boolean[3]) == null);
+		List<byte[]> broken = new ArrayList<byte[]>(joined);
+		broken.set(rows - 1, "99999999".getBytes(UTF8));
+		List<List<byte[]>> brokenColumns = new ArrayList<List<byte[]>>();
+		brokenColumns.add(broken);
+		brokenColumns.add(codeA);
+		brokenColumns.add(codeB);
+		check("one mismatching record is not a concatenation", ColumnLink.tryEncodeConcat(0, brokenColumns, new boolean[3]) == null);
+		List<List<byte[]>> shortColumns = new ArrayList<List<byte[]>>();
+		shortColumns.add(joined);
+		shortColumns.add(codeA);
+		shortColumns.add(codeB.subList(0, rows - 1));
+		check("columns of different lengths are not parts", ColumnLink.tryEncodeConcat(0, shortColumns, new boolean[3]) == null);
+
+		// 分解が一通りに決まらない (同じ文字が並ぶ) 列
+		List<byte[]> a1 = new ArrayList<byte[]>(Arrays.asList("1".getBytes(UTF8), "12".getBytes(UTF8), "1".getBytes(UTF8)));
+		List<byte[]> b1 = new ArrayList<byte[]>(Arrays.asList("11".getBytes(UTF8), "1".getBytes(UTF8), "11".getBytes(UTF8)));
+		List<byte[]> t1 = new ArrayList<byte[]>(Arrays.asList("111".getBytes(UTF8), "121".getBytes(UTF8), "111".getBytes(UTF8)));
+		List<List<byte[]>> ambiguous = new ArrayList<List<byte[]>>();
+		ambiguous.add(t1);
+		ambiguous.add(a1);
+		ambiguous.add(b1);
+		byte[] ambiguousLink = ColumnLink.tryEncodeConcat(0, ambiguous, new boolean[3]);
+		check("ambiguous decomposition is resolved by all records", ambiguousLink != null
+				&& same(t1, ColumnLink.decode(ambiguousLink, 0, Arrays.asList(null, a1, b1), 1, null)));
+
+		// 3 部品、4 部品
+		List<List<byte[]>> many = new ArrayList<List<byte[]>>();
+		for (int p = 0; p < 4; p++) {
+			List<byte[]> part = new ArrayList<byte[]>();
+			for (int i = 0; i < rows; i++) {
+				part.add(("p" + p + "_" + random.nextInt(50)).getBytes(UTF8));
+			}
+			many.add(part);
+		}
+		List<byte[]> whole = new ArrayList<byte[]>();
+		for (int i = 0; i < rows; i++) {
+			whole.add(concat(concat(many.get(0).get(i), many.get(1).get(i)), concat(many.get(2).get(i), many.get(3).get(i))));
+		}
+		many.add(whole);
+		byte[] manyLink = ColumnLink.tryEncodeConcat(4, many, new boolean[5]);
+		check("concatenation of 4 columns", manyLink != null && manyLink[2] == 4
+				&& same(whole, ColumnLink.decode(manyLink, 4, many.subList(0, 4), 1, null)));
+
+		// 探す手間: 列が多くても、1 レコードの分解と、候補の確認だけで済む
+		int wide = 300;
+		List<List<byte[]>> table = new ArrayList<List<byte[]>>();
+		for (int c = 0; c < wide; c++) {
+			List<byte[]> column = new ArrayList<byte[]>();
+			for (int i = 0; i < 3000; i++) {
+				column.add(("c" + c + "_" + random.nextInt(100000)).getBytes(UTF8));
+			}
+			table.add(column);
+		}
+		List<byte[]> target = new ArrayList<byte[]>();
+		for (int i = 0; i < 3000; i++) {
+			target.add(concat(table.get(17).get(i), table.get(250).get(i)));
+		}
+		table.add(target);
+		long start = System.nanoTime();
+		boolean[] none = new boolean[table.size()];
+		byte[] found = ColumnLink.tryEncodeConcat(wide, table, none);
+		int notFound = 0;
+		for (int c = 0; c < wide; c++) {
+			if (ColumnLink.tryEncodeConcat(c, table, none) == null) {
+				notFound++;
+			}
+		}
+		long millis = (System.nanoTime() - start) / 1000000;
+		System.out.println("search among " + table.size() + " columns x 3000 rows: " + millis + " ms (all columns)");
+		check("found among 300 columns", found != null && Arrays.equals(Arrays.copyOfRange(found, 0, 4), new byte[] { 13, 0, 2, 17 }));
+		check("no concatenation among the other columns", notFound == wide);
+		check("search is fast enough", millis < 5000);
+
+		// 同じ値の列が多い (組み合わせが多い) 場合も、探す数に上限がある
+		List<List<byte[]>> identical = new ArrayList<List<byte[]>>();
+		for (int c = 0; c < 200; c++) {
+			List<byte[]> column = new ArrayList<byte[]>();
+			for (int i = 0; i < 500; i++) {
+				column.add("a".getBytes(UTF8));
+			}
+			identical.add(column);
+		}
+		List<byte[]> aaaa = new ArrayList<byte[]>();
+		for (int i = 0; i < 500; i++) {
+			aaaa.add("aaaa".getBytes(UTF8));
+		}
+		identical.add(aaaa);
+		start = System.nanoTime();
+		boolean[] noneSame = new boolean[identical.size()];
+		byte[] sameLink = ColumnLink.tryEncodeConcat(200, identical, noneSame);
+		long sameMillis = (System.nanoTime() - start) / 1000000;
+		System.out.println("search among 200 identical columns: " + sameMillis + " ms");
+		check("many identical columns", sameLink != null && sameMillis < 2000);
+
+		// 不正なリンク
+		final List<List<byte[]>> parts = Arrays.asList(null, codeA, codeB);
+		for (byte[] bad : new byte[][] {
+			{ 13, 0, 2, 0, 1 }, { 13, 0, 2, 1, 5 }, { 13, 0, 1, 1 }, { 13, 0, 5, 1, 2, 1, 2, 1 }, { 13, 17, 2, 1, 2 }, { 13, 0, 2, 1, 2, 9 },
+			{ 13, 0, 2, 1 },
+		}) {
+			final byte[] payload = bad;
+			check("bad concatenation " + Arrays.toString(bad), throwsIllegalArgument(new Runnable() {
+				public void run() {
+					ColumnLink.decode(payload, 0, parts, 1, null);
+				}
+			}));
+		}
+		check("parts of different lengths fail", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(new byte[] { 13, 0, 2, 1, 2 }, 0, Arrays.asList(null, codeA, codeB.subList(0, 3)), 1, null);
+			}
+		}));
+		check("an undecoded part fails", throwsIllegalArgument(new Runnable() {
+			public void run() {
+				ColumnLink.decode(new byte[] { 13, 0, 2, 1, 2 }, 0, Arrays.asList(null, codeA, null), 1, null);
+			}
+		}));
+		boolean noOther = true;
+		for (int i = 0; i < 5000; i++) {
+			byte[] junk = new byte[1 + random.nextInt(12)];
+			random.nextBytes(junk);
+			junk[0] = 13;
+			if (junk.length > 3 && random.nextBoolean()) {
+				junk[1] = 0;
+				junk[2] = 2;
+				junk[3] = (byte) random.nextInt(3);
+			}
+			try {
+				ColumnLink.decode(junk, 0, parts, 1, null);
+			} catch (IllegalArgumentException e) {
+				// 期待どおり
+			} catch (RuntimeException e) {
+				noOther = false;
+				System.out.println("unexpected: " + e);
+			}
+		}
+		check("junk concatenations", noOther);
+
+		// 表全体: 連結の列が先頭にある。連結の列を、他の列のリンクの参照先にしない
+		List<List<byte[]>> bodies = new ArrayList<List<byte[]>>();
+		for (int i = 0; i < rows; i++) {
+			List<byte[]> record = new ArrayList<byte[]>();
+			record.add(joined.get(i));
+			record.add(codeA.get(i));
+			record.add(codeB.get(i));
+			record.add(("停留所" + new String(codeA.get(i), UTF8)).getBytes(UTF8));
+			record.add(joined.get(i));
+			bodies.add(record);
+		}
+		byte[] tableData = ColumnarTable.encode(bodies, 1, false, null, UTF8);
+		check("table with a concatenation round trips", sameTable(bodies, ColumnarTable.decode(tableData, UTF8)));
+		check("table without charset round trips", sameTable(bodies, ColumnarTable.decode(ColumnarTable.encode(bodies, 1, false, null), null)));
+		byte[] plain = ColumnarTable.encode(bodies, 1, false, ColumnCodec.Kind.RAW);
+		System.out.println("table with a concatenation: " + tableData.length + " bytes (all RAW: " + plain.length + " bytes)");
+
+		boolean damagedOk = true;
+		for (int i = 0; i < 5000; i++) {
+			byte[] junk = tableData.clone();
+			int flips = 1 + random.nextInt(3);
+			for (int f = 0; f < flips; f++) {
+				junk[random.nextInt(Math.min(junk.length, 80))] ^= 1 << random.nextInt(8);
+			}
+			try {
+				ColumnarTable.decode(junk, UTF8);
+			} catch (IllegalArgumentException e) {
+				// 期待どおり
+			} catch (RuntimeException e) {
+				damagedOk = false;
+				System.out.println("unexpected: " + e);
+			}
+		}
+		check("damaged tables with a concatenation", damagedOk);
+	}
+
 	private static void testRandomTables() {
 		Random random = new Random(51);
 		Charset[] charsets = { UTF8, MS932, UTF16LE, UTF16BE };
@@ -860,7 +1119,7 @@ public class DictionaryTest {
 			List<List<byte[]>> columns = new ArrayList<List<byte[]>>();
 			List<List<byte[]>> shared = alignedColumns(random, charset, rows, ids);
 			for (int c = 0; c < columnCount; c++) {
-				switch (random.nextInt(6)) {
+				switch (random.nextInt(7)) {
 				case 0:
 					columns.add(shared.get(random.nextInt(shared.size())));
 					break;
@@ -890,6 +1149,24 @@ public class DictionaryTest {
 					}
 					columns.add(similar);
 					break;
+				case 5:
+					// 前の 2 つの列を連結した列 (区切りが付くこともある)
+					List<byte[]> joined = new ArrayList<byte[]>();
+					if (c >= 2) {
+						List<byte[]> left = columns.get(random.nextInt(c));
+						List<byte[]> right = columns.get(random.nextInt(c));
+						byte[] separator = random.nextBoolean() ? new byte[0] : "-".getBytes(charset);
+						for (int i = 0; i < rows; i++) {
+							joined.add(concat(concat(left.get(i), separator), right.get(i)));
+						}
+					}
+					else {
+						for (int i = 0; i < rows; i++) {
+							joined.add(("w" + random.nextInt(3)).getBytes(charset));
+						}
+					}
+					columns.add(joined);
+					break;
 				default:
 					List<byte[]> text = new ArrayList<byte[]>();
 					for (int i = 0; i < rows; i++) {
@@ -897,6 +1174,11 @@ public class DictionaryTest {
 					}
 					columns.add(text);
 				}
+			}
+
+			// 連結の列が、部品の列より前にある場合も作る
+			if (random.nextInt(3) == 0) {
+				Collections.rotate(columns, 1 + random.nextInt(columnCount));
 			}
 
 			List<List<byte[]>> bodies = new ArrayList<List<byte[]>>();
@@ -969,6 +1251,7 @@ public class DictionaryTest {
 		testFunctionLinks();
 		testDeflate();
 		testReferences();
+		testConcatLinks();
 		testRandomTables();
 		testCompressor();
 
